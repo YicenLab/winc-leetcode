@@ -38,6 +38,19 @@ pub struct WincClient {
 }
 
 impl WincClient {
+    #[cfg(test)]
+    pub fn new_test() -> (Self, mpsc::UnboundedReceiver<String>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (
+            Self {
+                tx,
+                next_id: Arc::new(AtomicI64::new(1)),
+                pending: Arc::new(Mutex::new(HashMap::new())),
+            },
+            rx,
+        )
+    }
+
     /// Spawns blocking stdin/stdout LSP-framed JSON-RPC 2.0 I/O threads and returns
     /// the client handle + receiver for incoming notifications/host-requests.
     pub fn start_stdio() -> (Self, mpsc::UnboundedReceiver<IncomingMessage>) {

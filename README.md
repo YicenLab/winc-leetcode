@@ -1,6 +1,6 @@
 # winc-leetcode
 
-Cross-platform native Rust **LeetCode** plugin (`yicenlab.leetcode`) for the [Winc](https://github.com/DEEIX-AI/Winc) editor (`>= 0.4.0`).
+Cross-platform **unofficial** native Rust **LeetCode** plugin (`yicenlab.leetcode`) for the [Winc](https://github.com/DEEIX-AI/Winc) editor (`>= 0.4.0`).
 
 - Plugin documentation: [English](./plugins/leetcode/README.md) · [简体中文](./plugins/leetcode/README.zh-CN.md)
 - Changelog: [CHANGELOG.md](./plugins/leetcode/CHANGELOG.md)
@@ -43,7 +43,7 @@ winc-leetcode/
 
 ```bash
 chmod +x ./build.sh
-./build.sh --update-manifest
+./build.sh
 ./plugins/leetcode/.winc-bin/winc-leetcode --self-test
 ```
 
@@ -51,11 +51,11 @@ Then load `plugins/leetcode` in Winc via **Settings → Plugins → Add Plugin �
 
 ## Cross-Platform Release & Winc Registry Submission
 
-1. Push a release tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`).
+1. Push a release tag (e.g. `git tag v0.1.1 && git push origin v0.1.1`).
 2. GitHub Actions ([release.yml](./.github/workflows/release.yml)) compiles all 6 targets (`macos-arm64`, `macos-x64`, `linux-x64`, `linux-arm64`, `windows-x64`, `windows-arm64`), publishes the ZIP archives to the GitHub Release, and generates the ready-to-paste `main.binaries` block in the job summary (and `binaries.json`).
 3. Apply the generated `binaries.json` (which updates `plugins/leetcode/plugin.json` with `main.platforms`, cross-platform `command` entries, dual `permissions`, and all 6 `main.binaries` entries), validate, and commit to `main`:
    ```bash
-   gh release download v0.1.0 -p binaries.json --clobber
+   gh release download v0.1.1 -p binaries.json --clobber
    python3 scripts/apply-release-binaries.py binaries.json
    winc plugin check plugins/leetcode
    ```

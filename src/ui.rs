@@ -1891,8 +1891,8 @@ pub struct ProblemPanelCtx<'a> {
     pub testcase_text: &'a str,
     pub judging: bool,
     pub judge_status_text: Option<&'a str>,
+    pub judge_error: Option<&'a str>,
     pub last_result: Option<&'a JudgeResult>,
-    pub history: &'a [JudgeResult],
     pub is_favorite: bool,
 
     // Solutions tab state
@@ -2168,17 +2168,6 @@ pub fn build_problem_panel_nodes(ctx: &ProblemPanelCtx<'_>) -> Vec<Value> {
             node_link(if cn { "网页打开" } else { "Web" }, &detail.web_url()),
         ],
     ));
-
-    if ctx.judging {
-        nodes.push(node_text_tone(
-            ctx.judge_status_text.unwrap_or(if cn {
-                "⏳ 正在力扣云端判题中，请稍候..."
-            } else {
-                "⏳ Judging on LeetCode..."
-            }),
-            "info",
-        ));
-    }
 
     nodes.push(node_separator());
 
@@ -2502,7 +2491,11 @@ fn build_solutions_tab(ctx: &ProblemPanelCtx<'_>, detail: &ProblemDetail, cn: bo
     for (idx, sol) in ctx.solutions.iter().take(MAX_LOADED_SOLUTIONS).enumerate() {
         let mut title_spans = Vec::new();
         if sol.by_leetcode {
-            title_spans.push(json!({ "text": "[官方] ", "bold": true, "fg": "ansi:yellow" }));
+            title_spans.push(json!({
+                "text": if cn { "[官方] " } else { "[Official] " },
+                "bold": true,
+                "fg": "ansi:yellow"
+            }));
         }
         title_spans.push(json!({ "text": sol.title, "bold": true }));
 
@@ -2624,7 +2617,19 @@ fn build_solutions_tab(ctx: &ProblemPanelCtx<'_>, detail: &ProblemDetail, cn: bo
 fn build_result_tab(ctx: &ProblemPanelCtx<'_>, cn: bool) -> Value {
     let mut children: Vec<Value> = Vec::new();
 
-    if let Some(res) = ctx.last_result {
+    if ctx.judging {
+        children.push(node_text_tone(
+            ctx.judge_status_text.unwrap_or(if cn {
+                "⏳ 正在力扣云端判题中，请稍候..."
+            } else {
+                "⏳ Judging on LeetCode..."
+            }),
+            "info",
+        ));
+        children.push(json!({ "type": "progress", "value": 0.6, "tone": "info" }));
+    } else if let Some(err) = ctx.judge_error {
+        children.push(node_text_tone(err, "error"));
+    } else if let Some(res) = ctx.last_result {
         let accepted = res.is_accepted();
         let kind_label = if res.is_submit {
             if cn { "正式提交" } else { "Submission" }
@@ -2730,37 +2735,6 @@ fn build_result_tab(ctx: &ProblemPanelCtx<'_>, cn: bool) -> Value {
                 "No judge results yet. Click Test (Ctrl+Alt+T) or Submit (Ctrl+Alt+S) to evaluate your solution."
             },
             true,
-        ));
-    }
-
-    if ctx.history.len() > 1 {
-        children.push(node_separator());
-        let head = vec![vec![
-            json!(if cn { "时间" } else { "Time" }),
-            json!(if cn { "类型" } else { "Type" }),
-            json!(if cn { "题目" } else { "Problem" }),
-            json!(if cn { "状态" } else { "Status" }),
-            json!(if cn { "用时" } else { "Runtime" }),
-        ]];
-        let body: Vec<Vec<Value>> = ctx
-            .history
-            .iter()
-            .rev()
-            .take(15)
-            .map(|h| {
-                vec![
-                    json!(h.timestamp),
-                    json!(if h.is_submit { "Submit" } else { "Test" }),
-                    json!(format!("#{}", h.problem_id)),
-                    json!(h.status_msg),
-                    json!(h.status_runtime),
-                ]
-            })
-            .collect();
-        children.push(node_table(
-            Some(if cn { "本次会话记录" } else { "Session History" }),
-            head,
-            body,
         ));
     }
 

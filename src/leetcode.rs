@@ -1403,7 +1403,7 @@ query ugcArticleSolutionArticle($slug: String, $topicId: ID) {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            let err_detail = extract_http_error(&text, zh);
+            let err_detail = extract_http_error(status, &text, zh);
             return Err(anyhow!(if zh {
                 format!("运行测试失败 (HTTP {}): {}", status.as_u16(), err_detail)
             } else {
@@ -1465,7 +1465,7 @@ query ugcArticleSolutionArticle($slug: String, $topicId: ID) {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            let err_detail = extract_http_error(&text, zh);
+            let err_detail = extract_http_error(status, &text, zh);
             return Err(anyhow!(if zh {
                 format!("提交代码失败 (HTTP {}): {}", status.as_u16(), err_detail)
             } else {
@@ -1635,44 +1635,98 @@ query ugcArticleSolutionArticle($slug: String, $topicId: ID) {
         }))
     }
 
-    /// Downloads a remote problem/solution image for Winc's `winc/putImage` native display.
-    /// Enforces a 2.5 MiB safety cap so base64 JSON stays well within Winc's 4 MiB message limit.
+    /// Downloads a remote HTTPS image for Winc's `winc/putImage` native display.
+    ///
+    /// Security & privacy safeguards:
+    /// - Enforces HTTPS on every hop (max 5 manual redirects).
+    /// - Resolves DNS before connecting, rejects all non-public/local/private IPs, and pins
+    ///   the verified public addresses to prevent SSRF and DNS rebinding.
+    /// - Sends no cookies; sends `Referer` only to official LeetCode domains (omitted for
+    ///   third-party image hosts referenced in community solutions).
+    /// - Caps response size at 2.5 MiB so base64 JSON stays well within Winc's 4 MiB limit.
     pub async fn fetch_image_bytes(&self, url: &str) -> Result<(&'static str, Vec<u8>)> {
-        let referer = if url.contains("leetcode.cn") || url.contains("leetcode-cn.com") {
-            "https://leetcode.cn/"
-        } else {
-            "https://leetcode.com/"
-        };
-        let resp = self
-            .http
-            .get(url)
-            .header(reqwest::header::REFERER, referer)
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await?;
+        const MAX_IMAGE_BYTES: usize = 2_500_000;
+        let mut current = reqwest::Url::parse(url)
+            .map_err(|e| anyhow!("Invalid image URL {url}: {e}"))?;
 
-        if !resp.status().is_success() {
-            return Err(anyhow!("HTTP {} fetching image {}", resp.status(), url));
+        for _hop in 0..=5 {
+            if !is_safe_remote_image_parsed_url(&current) {
+                return Err(anyhow!("Blocked unsafe image URL: {current}"));
+            }
+            let host = current
+                .host_str()
+                .ok_or_else(|| anyhow!("Missing image host: {current}"))?
+                .to_string();
+            let port = current.port_or_known_default().unwrap_or(443);
+
+            let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .with_context(|| format!("DNS lookup failed for {host}"))?
+                .collect();
+            if resolved.is_empty() || resolved.iter().any(|a| !is_public_ip(a.ip())) {
+                return Err(anyhow!("Blocked non-public address for image host: {host}"));
+            }
+
+            let pinned_client = Client::builder()
+                .user_agent(BROWSER_UA)
+                .redirect(reqwest::redirect::Policy::none())
+                .resolve_to_addrs(&host, &resolved)
+                .timeout(Duration::from_secs(15))
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+                .context("failed to build pinned image HTTP client")?;
+
+            let mut req = pinned_client.get(current.clone());
+            if let Some(referer) = leetcode_image_referer(&host) {
+                req = req.header(reqwest::header::REFERER, referer);
+            }
+            let mut resp = req.send().await?;
+
+            if resp.status().is_redirection() {
+                let loc = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| anyhow!("Redirect missing Location header for {current}"))?;
+                current = current
+                    .join(loc)
+                    .map_err(|e| anyhow!("Invalid redirect URL {loc}: {e}"))?;
+                continue;
+            }
+
+            if !resp.status().is_success() {
+                return Err(anyhow!("HTTP {} fetching image {}", resp.status(), current));
+            }
+            if let Some(cl) = resp.content_length() {
+                if cl as usize > MAX_IMAGE_BYTES {
+                    return Err(anyhow!("Image exceeds 2.5 MiB limit"));
+                }
+            }
+
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+
+            let mut bytes = Vec::new();
+            while let Some(chunk) = resp.chunk().await? {
+                if bytes.len() + chunk.len() > MAX_IMAGE_BYTES {
+                    return Err(anyhow!("Image exceeds 2.5 MiB limit"));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            if bytes.is_empty() {
+                return Err(anyhow!("Empty image body"));
+            }
+
+            let mime = detect_image_mime(&bytes, &content_type, current.as_str())
+                .ok_or_else(|| anyhow!("Unsupported image format for {current}"))?;
+            return Ok((mime, bytes));
         }
 
-        let content_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-
-        let bytes = resp.bytes().await?.to_vec();
-        if bytes.is_empty() {
-            return Err(anyhow!("Empty image body"));
-        }
-        if bytes.len() > 2_500_000 {
-            return Err(anyhow!("Image exceeds 2.5 MiB limit"));
-        }
-
-        let mime = detect_image_mime(&bytes, &content_type, url)
-            .ok_or_else(|| anyhow!("Unsupported image format for {url}"))?;
-        Ok((mime, bytes))
+        Err(anyhow!("Too many redirects fetching image {url}"))
     }
 }
 
@@ -1732,24 +1786,53 @@ fn extract_string_list(val: Option<&Value>) -> Vec<String> {
     }
 }
 
-fn extract_http_error(body: &str, zh: bool) -> String {
+fn extract_http_error(status: reqwest::StatusCode, body: &str, zh: bool) -> String {
     if let Ok(v) = serde_json::from_str::<Value>(body) {
-        if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+        if let Some(err) = v.get("error").and_then(|e| e.as_str()).filter(|s| !s.trim().is_empty()) {
             return err.to_string();
         }
-        if let Some(detail) = v.get("detail").and_then(|e| e.as_str()) {
+        if let Some(detail) = v
+            .get("detail")
+            .and_then(|e| e.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
             return detail.to_string();
         }
     }
     let trimmed = body.trim();
-    if trimmed.is_empty() {
-        if zh {
-            "请确认已登录且 Cookie 未过期，或稍后重试".to_string()
-        } else {
-            "Please verify you are signed in with a valid Cookie, or try again later".to_string()
+    if !trimmed.is_empty() && !trimmed.starts_with('<') {
+        return trimmed.chars().take(240).collect();
+    }
+    match status.as_u16() {
+        429 => {
+            if zh {
+                "请求过于频繁（力扣限流），请等待几秒后重试".to_string()
+            } else {
+                "Too many requests (rate-limited by LeetCode). Please wait a few seconds and retry"
+                    .to_string()
+            }
         }
-    } else {
-        trimmed.chars().take(240).collect()
+        401 | 403 => {
+            if zh {
+                "登录状态已失效或 Cookie 已过期，请重新登录".to_string()
+            } else {
+                "Session expired or unauthorized. Please sign in again".to_string()
+            }
+        }
+        500..=599 => {
+            if zh {
+                "力扣服务器暂时不可用，请稍后重试".to_string()
+            } else {
+                "LeetCode server temporarily unavailable. Please try again later".to_string()
+            }
+        }
+        _ => {
+            if zh {
+                "请求失败，请稍后重试".to_string()
+            } else {
+                "Request failed; please try again later".to_string()
+            }
+        }
     }
 }
 
@@ -1823,6 +1906,95 @@ pub fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Returns `true` for HTTPS image URLs that do not target local/private hosts or IP literals.
+/// DNS resolution is additionally validated against [`is_public_ip`] before connecting.
+pub fn is_safe_remote_image_url(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .map(|u| is_safe_remote_image_parsed_url(&u))
+        .unwrap_or(false)
+}
+
+fn is_safe_remote_image_parsed_url(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(raw_host) = url.host_str() else {
+        return false;
+    };
+    let h = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if h.is_empty()
+        || h == "localhost"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".internal")
+    {
+        return false;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return is_public_ip(ip);
+    }
+    true
+}
+
+fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let is_cgnat = o[0] == 100 && (o[1] & 0xC0) == 64;
+            let is_benchmark = o[0] == 198 && (o[1] & 0xFE) == 18;
+            let is_reserved = o[0] >= 240;
+            let is_this_net = o[0] == 0;
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || is_cgnat
+                || is_benchmark
+                || is_reserved
+                || is_this_net)
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(std::net::IpAddr::V4(v4));
+            }
+            let segs = v6.segments();
+            let is_ula = (segs[0] & 0xFE00) == 0xFC00;
+            let is_link_local = (segs[0] & 0xFFC0) == 0xFE80;
+            let is_site_local = (segs[0] & 0xFFC0) == 0xFEC0;
+            let is_doc = segs[0] == 0x2001 && segs[1] == 0x0DB8;
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_ula
+                || is_link_local
+                || is_site_local
+                || is_doc)
+        }
+    }
+}
+
+fn leetcode_image_referer(host: &str) -> Option<&'static str> {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    if h == "leetcode.cn"
+        || h.ends_with(".leetcode.cn")
+        || h == "leetcode-cn.com"
+        || h.ends_with(".leetcode-cn.com")
+    {
+        Some("https://leetcode.cn/")
+    } else if h == "leetcode.com" || h.ends_with(".leetcode.com") {
+        Some("https://leetcode.com/")
+    } else {
+        None
+    }
+}
+
 fn current_time_label() -> String {
     let secs = now_epoch_secs();
     // Simple UTC+8 HH:MM:SS display without pulling chrono crate
@@ -1831,4 +2003,64 @@ fn current_time_label() -> String {
     let m = (day_secs % 3600) / 60;
     let s = day_secs % 60;
     format!("{h:02}:{m:02}:{s:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn allows_public_https_images_and_blocks_private_or_http() {
+        assert!(is_safe_remote_image_url(
+            "https://pic.leetcode.cn/1700000000-abc-demo.png"
+        ));
+        assert!(is_safe_remote_image_url(
+            "https://assets.leetcode.com/uploads/2020/01/01/tree.jpg"
+        ));
+        assert!(is_safe_remote_image_url(
+            "https://raw.githubusercontent.com/example/repo/main/diagram.png"
+        ));
+        assert!(!is_safe_remote_image_url(
+            "http://pic.leetcode.cn/insecure.png"
+        ));
+        assert!(!is_safe_remote_image_url("https://localhost/secret.png"));
+        assert!(!is_safe_remote_image_url("https://127.0.0.1/internal.png"));
+        assert!(!is_safe_remote_image_url("https://10.0.0.5/intranet.png"));
+        assert!(!is_safe_remote_image_url("https://192.168.1.1/router.png"));
+        assert!(!is_safe_remote_image_url("https://169.254.169.254/latest"));
+        assert!(!is_safe_remote_image_url("https://[::1]/loopback.png"));
+
+        assert!(is_public_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1))));
+        assert!(!is_public_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(!is_public_ip(IpAddr::V6(
+            "::ffff:127.0.0.1".parse().unwrap()
+        )));
+        assert!(!is_public_ip(IpAddr::V6("fe80::1".parse().unwrap())));
+        assert!(!is_public_ip(IpAddr::V6("fc00::1".parse().unwrap())));
+
+        assert_eq!(leetcode_image_referer("pic.leetcode.cn"), Some("https://leetcode.cn/"));
+        assert_eq!(leetcode_image_referer("assets.leetcode.com"), Some("https://leetcode.com/"));
+        assert_eq!(leetcode_image_referer("i.imgur.com"), None);
+    }
+
+    #[test]
+    fn extracts_status_aware_http_errors() {
+        let rate_zh = extract_http_error(reqwest::StatusCode::TOO_MANY_REQUESTS, "", true);
+        assert!(rate_zh.contains("限流") && !rate_zh.contains("Cookie"));
+        let rate_en = extract_http_error(reqwest::StatusCode::TOO_MANY_REQUESTS, "", false);
+        assert!(rate_en.contains("rate-limited") && !rate_en.contains("sign in"));
+
+        let auth_zh = extract_http_error(reqwest::StatusCode::FORBIDDEN, "", true);
+        assert!(auth_zh.contains("Cookie") || auth_zh.contains("登录"));
+
+        let json_err = extract_http_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"error":"Invalid test case"}"#,
+            false,
+        );
+        assert_eq!(json_err, "Invalid test case");
+    }
 }

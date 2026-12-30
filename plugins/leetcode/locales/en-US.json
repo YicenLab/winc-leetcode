@@ -1,6 +1,6 @@
 {
   "plugin.name": "LeetCode",
-  "plugin.description": "LeetCode plugin for Winc with CN/Global support, explorer, solutions, and judging.",
+  "plugin.description": "Unofficial LeetCode plugin for Winc with CN/Global support, explorer, solutions, and judging.",
   "setting.endpoint.title": "Endpoint",
   "setting.endpoint.description": "Switch between leetcode.cn and leetcode.com.",
   "setting.endpoint.cn": "LeetCode China (leetcode.cn)",
@@ -13,7 +13,7 @@
   "setting.defaultLanguage.title": "Default Language",
   "setting.defaultLanguage.description": "Default language for new solution files.",
   "setting.workspaceFolder.title": "Workspace Folder",
-  "setting.workspaceFolder.description": "Folder for solution files (empty uses workspace/leetcode).",
+  "setting.workspaceFolder.description": "Folder for solution files (empty uses ~/.winc-leetcode).",
   "setting.workspaceFolder.placeholder": "e.g., ~/leetcode-solutions",
   "setting.fileNameFormat.title": "File Name Format",
   "setting.fileNameFormat.description": "Naming rule for new files (defaults to site title, like vscode-leetcode).",
@@ -54,6 +54,6 @@
   "menu.preview.title": "LeetCode: Preview Current Problem",
   "menu.search.title": "LeetCode: Search Problems",
   "menu.daily.title": "LeetCode: Open Daily Challenge",
-  "menu.signIn.title": "LeetCode: Sign In with Cookie",
+  "menu.signIn.title": "LeetCode: Sign In",
   "menu.switchEndpoint.title": "LeetCode: Switch Endpoint (CN / US)"
 }

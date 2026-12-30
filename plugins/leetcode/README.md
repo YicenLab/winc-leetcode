@@ -2,13 +2,13 @@
 
 English | [简体中文](./README.zh-CN.md)
 
-A cross-platform native Rust **Code Plugin** bringing the classic `vscode-leetcode` workflow to the **Winc** editor (`>= 0.4.0`) on **Windows**, **macOS**, and **Linux** — with zero external runtime dependencies (no Node.js, Python, or `leetcode-cli` required).
+An **unofficial**, cross-platform native Rust **Code Plugin** bringing the classic `vscode-leetcode` workflow to the **Winc** editor (`>= 0.4.0`) on **Windows**, **macOS**, and **Linux** — with zero external runtime dependencies (no Node.js, Python, or `leetcode-cli` required).
 
 ## Features
 
 - **Dual-Site & Bilingual UI**: Switch seamlessly between **LeetCode China (`leetcode.cn`)** and **LeetCode Global (`leetcode.com`)**, with configurable **UI Language** (`auto` by site, always `zh-CN`, or always `en-US`) covering all panels, prompts, error messages, and browser login feedback.
 - **Focused 3-Pane Workflow**:
-  - **Left Problem Explorer (`sidebar`)**: Switch via the LeetCode icon in Winc's sidebar view switcher. Includes Daily Challenge, Study Plans (Hot 100, Top Interview 150, add/remove official free plans by picker/URL/slug or custom lists), All Problems (ordered 100-problem buckets + special series), Difficulty, Topic Tags, Progress Status, Favorites & Recent, and live local/remote search.
+  - **Left Problem Explorer (`sidebar`)**: Switch via the LeetCode icon in Winc's sidebar view switcher. Includes Daily Challenge, Study Plans (Hot 100, Top Interview 150, add/remove official free plans by picker/URL/slug or custom lists), All Problems (ordered 100-problem buckets + special series), Difficulty, Topic Tags, Progress Status, Favorites & Recent, and live local/remote search. Clicking a problem previews it and automatically opens its existing local solution file if present (read-only; never creates files).
   - **Center Code Editor**: Distraction-free editing with `@lc` header detection, context menu actions (`Preview`, `Run Test`, `Submit`), and keyboard shortcuts.
   - **Right Problem & Judge Panel (`panel`)**: Toggle via the LeetCode icon on the right end of the status bar (auto-opening on problem click and context-menu actions is expected in Winc `0.4.1+`; on earlier versions, click the status bar icon manually to open it). Native Markdown + inline image rendering, language selector, **Community Solutions** (keyword search, sort/language filters, bounded pagination, full article view, 1-click link copy), custom testcases, judge result tables, and hints.
 - **100% `vscode-leetcode` Compatible**:
@@ -18,18 +18,18 @@ A cross-platform native Rust **Code Plugin** bringing the classic `vscode-leetco
   - Recursively locates existing solution files across naming styles and subfolders so clicking **Start Coding** never creates duplicates or moves existing files.
 - **Multi-Language Auto LSP Setup (Non-Invasive)**:
   - Automatically configures LSP/linter helpers without overwriting user-customized configs; all in-file preambles stay above `@lc code=start` and are never submitted.
-  - Consolidates regenerable helpers under `.winc-leetcode/lsp/<lang>/` (alongside `.winc-leetcode/data/` reserved for portable user data):
-    - **C / C++**: Relative-path `.clangd` (`CompilationDatabase: .winc-leetcode/lsp/cpp`, `Index: Background: Skip`), `prelude.hpp` (with `IWYU pragma` exports), `<bits/stdc++.h>` shim, and per-problem `class Node` / interactive API stubs.
-    - **Python**: `pyrightconfig.json` (`basedpyright` & `pyright`), `ruff.toml`, and `.winc-leetcode/lsp/python/_leetcode_prelude.py`.
-    - **TypeScript / JavaScript**: `tsconfig.json`, `.winc-leetcode/lsp/ts/leetcode.d.ts`, and `export {};` scope isolation.
+  - Consolidates regenerable helpers under `.winc-lc/lsp/<lang>/` (alongside `.winc-lc/data/` reserved for portable user data):
+    - **C / C++**: Relative-path `.clangd` (`CompilationDatabase: .winc-lc/lsp/cpp`, `Index: Background: Skip`), `prelude.hpp` (with `IWYU pragma` exports), `<bits/stdc++.h>` shim, and per-problem `class Node` / interactive API stubs.
+    - **Python**: `pyrightconfig.json` (`basedpyright` & `pyright`), `ruff.toml`, and `.winc-lc/lsp/python/_leetcode_prelude.py`.
+    - **TypeScript / JavaScript**: `tsconfig.json`, `.winc-lc/lsp/ts/leetcode.d.ts`, and `export {};` scope isolation.
     - **Rust**: Managed `rust-project.json` indexing standalone `*.rs` files as isolated crates with auto-discovered `sysroot` (skipped when `Cargo.toml` exists).
     - **Go / Dart / Java / C# / Kotlin / Swift / PHP / Scala / Ruby**: Language-appropriate workspace configs and non-submitted preambles.
 
 ## Workspace Layout
 
 ```text
-<solutions-folder>/
-├── .winc-leetcode/
+~/.winc-leetcode/         # Default solutions folder (or your configured workspaceFolder)
+├── .winc-lc/
 │   ├── lsp/              # Regenerable LSP helper files grouped by language (cpp/, python/, ts/)
 │   └── data/             # Reserved for portable user data
 ├── .clangd               # Pure relative paths (generated once at root, covers all subfolders)
@@ -56,20 +56,22 @@ Browsing problems, viewing descriptions/solutions, and generating code templates
 
 ## Data & Privacy
 
+- **Lazy activation**: Initializing the plugin creates no workspace files and sends no network requests until you open a plugin page or invoke a plugin command.
 - **Data read**:
   - The active editor buffer and solution files inside your configured solutions folder (to detect `@lc` headers and avoid duplicate files).
   - System default browser registration (OS registry on Windows, LaunchServices on macOS, `xdg-settings`/`xdg-mime` on Linux) when you explicitly trigger **Browser Auto-Login**.
   - `LEETCODE_SESSION` and `csrftoken` cookies from the dedicated local login browser profile during **Browser Auto-Login**.
 - **Data saved locally**:
-  - Under the OS application config directory (`%APPDATA%\winc-leetcode` on Windows, `~/Library/Application Support/winc-leetcode` on macOS, `~/.config/winc-leetcode` on Linux): `sessions.json` (your LeetCode session cookies), `catalog-cn.json` / `catalog-com.json` (cached problem catalog), and `preferences.json` (favorites, recent problems, saved study plans, custom testcases).
-  - Under your configured solutions folder: generated solution files, `.winc-leetcode/{lsp/, data/}`, and non-invasive LSP configuration files (only when **Auto-Configure LSP** is enabled).
+  - Under the OS application config directory (`%APPDATA%\winc-leetcode` on Windows, `~/Library/Application Support/winc-leetcode` on macOS, `~/.config/winc-leetcode` on Linux; `0700` on Unix): `sessions.json` (your LeetCode session cookies, restricted to `0600` on Unix), `catalog-cn.json` / `catalog-com.json` (cached problem catalog), `preferences.json` (favorites, recent problems, saved study plans, custom testcases), and `browser-auth-{cn,com}` (isolated login browser profile, `0700` on Unix). Signing out removes both the site's saved session from `sessions.json` and its `browser-auth-*` profile directory.
+  - Under your solutions folder (`~/.winc-leetcode` by default, or your configured `workspaceFolder`; created only when you generate or open a solution inside that folder): generated solution files, `.winc-lc/{lsp/, data/}`, and non-invasive LSP configuration files (only when **Auto-Configure LSP** is enabled; never written into unrelated projects, and skips project roots with `pyproject.toml`, `CMakeLists.txt`, `Cargo.toml`, `package.json`, `pom.xml`/`build.gradle`, or unmanaged `go.mod`).
 - **Data sent to external services**:
-  - Network requests are sent **only** to the LeetCode site you selected (`https://leetcode.cn` or `https://leetcode.com`) to fetch problem catalogs, descriptions, embedded problem images, community solutions, and to run/submit your code.
-  - No third-party analytics, telemetry, or external proxy servers are used.
+  - All account, problem catalog, solution text, test, and submission requests are sent **only** to your selected LeetCode site (`https://leetcode.cn` or `https://leetcode.com`).
+  - When viewing problem descriptions or community solutions that contain embedded images, the plugin fetches those image URLs over **HTTPS** so Winc can render them natively. Because community solution authors may embed images hosted on external image hosts, opening a community solution may send HTTPS `GET` requests to those third-party image hosts. All image fetches block private/local/loopback IPs (including across redirects), send **no cookies**, and omit `Referer` / `Origin` headers for non-LeetCode hosts.
+  - No analytics, telemetry, or proxy servers are used.
 
 ## Permissions & Dependencies
 
 - **Permissions**:
   - `process`: Starts the plugin's bundled native binary (`winc-leetcode` / `winc-leetcode.exe`).
-  - `file (scope: all)`: Required because users commonly configure a solutions directory outside the currently open workspace folder (e.g., `~/.leetcode`).
+  - `file (scope: all)`: Required because the default solutions directory (`~/.winc-leetcode`) and user-configured solution folders commonly live outside the currently open workspace.
 - **Runtime Dependencies**: None for core functionality. Optional Chromium-based browser for 1-click browser login (manual Cookie paste works without any browser).

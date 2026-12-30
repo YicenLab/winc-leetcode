@@ -2,7 +2,7 @@
 name = "winc-leetcode"
 version = "0.1.0"
 edition = "2021"
-description = "LeetCode (leetcode.cn & leetcode.com) code plugin backend for Winc editor"
+description = "Unofficial LeetCode (leetcode.cn & leetcode.com) code plugin backend for Winc editor"
 license = "MIT"
 repository = "https://github.com/YicenLab/winc-leetcode"
 

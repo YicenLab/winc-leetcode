@@ -10,7 +10,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::leetcode::LeetCodeApi;
 use crate::models::{Endpoint, UserSession};
-use crate::storage::app_data_dir;
+use crate::storage::{app_data_dir_path, ensure_app_data_dir, ensure_private_dir};
 
 /// Detects the user's OS default HTTPS browser executable across Windows, macOS, and Linux.
 ///
@@ -472,6 +472,26 @@ fn cookie_domain_matches(domain: &str, endpoint: Endpoint) -> bool {
     }
 }
 
+/// Returns the isolated browser profile directory path for `endpoint` without creating it.
+pub fn browser_profile_dir(endpoint: Endpoint) -> PathBuf {
+    app_data_dir_path().join(match endpoint {
+        Endpoint::Cn => "browser-auth-cn",
+        Endpoint::Com => "browser-auth-com",
+    })
+}
+
+/// Removes the isolated login browser profile directory for `endpoint` when signing out,
+/// clearing any stored browser cookies and session state.
+pub fn clear_browser_profile(endpoint: Endpoint) {
+    clear_profile_at(&browser_profile_dir(endpoint));
+}
+
+fn clear_profile_at(dir: &Path) {
+    if dir.exists() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// Launches the user's system default browser (when Chromium-based, or custom/fallback Chromium)
 /// with an isolated profile & loopback CDP port directly to the official LeetCode login page,
 /// waits for the user to finish signing in, automatically captures `LEETCODE_SESSION` & `csrftoken`,
@@ -495,11 +515,10 @@ pub async fn browser_interactive_sign_in(
     };
 
     let port = allocate_local_port()?;
-    let profile_dir = app_data_dir().join(match endpoint {
-        Endpoint::Cn => "browser-auth-cn",
-        Endpoint::Com => "browser-auth-com",
-    });
-    let _ = std::fs::create_dir_all(&profile_dir);
+    let _ = ensure_app_data_dir();
+    let profile_dir = browser_profile_dir(endpoint);
+    let profile_existed = profile_dir.exists();
+    let _ = ensure_private_dir(&profile_dir);
 
     let mut cmd = Command::new(&browser);
     cmd.arg(format!("--remote-debugging-port={port}"))
@@ -662,6 +681,13 @@ pub async fn browser_interactive_sign_in(
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
     if let Ok(None) = child.try_wait() {
         let _ = child.kill().await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+    }
+
+    // If the user closed/cancelled before signing in and no profile existed beforehand,
+    // remove the freshly created empty profile directory immediately.
+    if outcome.is_err() && !profile_existed {
+        clear_profile_at(&profile_dir);
     }
 
     outcome
@@ -967,5 +993,17 @@ mod tests {
         assert!(is_chromium_browser_exe(Path::new("/usr/bin/brave-browser")));
         assert!(!is_chromium_browser_exe(Path::new("/usr/bin/firefox")));
         assert!(!is_chromium_browser_exe(Path::new("/Applications/Safari.app/Contents/MacOS/Safari")));
+    }
+
+    #[test]
+    fn clears_browser_profile_directory_on_sign_out() {
+        let dir = std::env::temp_dir().join(format!("winc_lc_profile_test_{}", std::process::id()));
+        let nested = dir.join("Default");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("Cookies"), b"dummy").unwrap();
+        assert!(dir.exists());
+
+        clear_profile_at(&dir);
+        assert!(!dir.exists());
     }
 }

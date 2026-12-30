@@ -130,31 +130,20 @@ fn should_skip_scan_dir(name: &str) -> bool {
         )
 }
 
-/// Recursively scans `base_dir` (up to depth 3, skipping dot-dirs like `.winc-leetcode`/`.git`
-/// and build folders) to find an existing solution file for the same problem & language
-/// regardless of naming style or subfolder grouping, preventing duplicate file creation.
-pub fn find_existing_solution_file(
-    base_dir: &Path,
-    detail: &ProblemDetail,
-    lang_slug: &str,
-) -> Option<PathBuf> {
+fn walk_solution_files_bfs<F>(base_dir: &Path, mut visit: F)
+where
+    F: FnMut(PathBuf) -> bool,
+{
     if !base_dir.is_dir() {
-        return None;
+        return;
     }
-    let info = lang_info(lang_slug);
-    let target_ext = info.ext;
-    let fid = detail.frontend_id.trim();
-    let fid_sanitized = sanitize_filename_part(fid);
-
     let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
     queue.push_back((base_dir.to_path_buf(), 0));
-    let mut prefix_match: Option<PathBuf> = None;
 
     while let Some((dir, depth)) = queue.pop_front() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
-
         let mut files: Vec<PathBuf> = Vec::new();
         let mut subdirs: Vec<PathBuf> = Vec::new();
         for entry in entries.flatten() {
@@ -170,51 +159,106 @@ pub fn find_existing_solution_file(
                 files.push(path);
             }
         }
-
         files.sort();
         subdirs.sort();
 
         for path in files {
-            let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if !ext_matches_lang(ext, target_ext) {
-                continue;
-            }
-
-            // Priority 1: Authoritative `@lc ... id=... lang=...` header match (wins across all depths)
-            if let Some(head) = read_file_head(&path, 4096) {
-                if let Some(meta) = parse_lc_file(&head) {
-                    let id_ok = meta.frontend_id.trim().eq_ignore_ascii_case(fid)
-                        || meta
-                            .slug
-                            .as_deref()
-                            .map(|s| s.eq_ignore_ascii_case(&detail.title_slug))
-                            .unwrap_or(false);
-                    if id_ok && langs_compatible(&meta.lang, lang_slug) {
-                        return Some(path);
-                    }
-                }
-            }
-
-            // Priority 2: Filename stem starts with `<id>.` / `<id>_` / `<id>-` / `<id> `
-            if prefix_match.is_none() {
-                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    if stem_matches_problem_id(stem, fid)
-                        || stem_matches_problem_id(stem, &fid_sanitized)
-                    {
-                        prefix_match = Some(path);
-                    }
-                }
+            if visit(path) {
+                return;
             }
         }
-
         for sub in subdirs {
             queue.push_back((sub, depth + 1));
         }
     }
+}
 
-    prefix_match
+fn lc_meta_matches_problem(meta: &LcFileMeta, detail: &ProblemDetail) -> bool {
+    if meta.endpoint != detail.endpoint {
+        return false;
+    }
+    let fid = detail.frontend_id.trim();
+    meta.frontend_id.trim().eq_ignore_ascii_case(fid)
+        || meta
+            .slug
+            .as_deref()
+            .map(|s| s.eq_ignore_ascii_case(&detail.title_slug))
+            .unwrap_or(false)
+}
+
+/// Recursively scans `base_dir` (up to depth 3, skipping dot-dirs like `.winc-lc`/`.git`
+/// and build folders) to find an existing solution file for the same problem, site & language
+/// regardless of naming style or subfolder grouping, preventing duplicate file creation.
+pub fn find_existing_solution_file(
+    base_dir: &Path,
+    detail: &ProblemDetail,
+    lang_slug: &str,
+) -> Option<PathBuf> {
+    let target_ext = lang_info(lang_slug).ext;
+    let fid = detail.frontend_id.trim();
+    let fid_sanitized = sanitize_filename_part(fid);
+    let mut exact_match: Option<PathBuf> = None;
+    let mut prefix_match: Option<PathBuf> = None;
+
+    walk_solution_files_bfs(base_dir, |path| {
+        let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+            return false;
+        };
+        if !ext_matches_lang(ext, target_ext) {
+            return false;
+        }
+
+        // Priority 1: Authoritative `@lc ... app=... id=... lang=...` header match
+        if let Some(meta) = read_file_head(&path, 4096).and_then(|h| parse_lc_file(&h)) {
+            if lc_meta_matches_problem(&meta, detail) && langs_compatible(&meta.lang, lang_slug) {
+                exact_match = Some(path);
+                return true;
+            }
+            // Do not let a file explicitly tagged for another site/problem fall through to prefix match.
+            return false;
+        }
+
+        // Priority 2: Filename stem starts with `<id>.` / `<id>_` / `<id>-` / `<id> `
+        if prefix_match.is_none() {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                if stem_matches_problem_id(stem, fid)
+                    || stem_matches_problem_id(stem, &fid_sanitized)
+                {
+                    prefix_match = Some(path);
+                }
+            }
+        }
+        false
+    });
+
+    exact_match.or(prefix_match)
+}
+
+/// Finds an existing local solution file for `detail`, prioritizing `preferred_lang` first
+/// and falling back to an authoritative `@lc` header match (for the same endpoint) in any language.
+/// Purely read-only: returns `None` cleanly if `base_dir` does not exist or the file was deleted.
+pub fn find_existing_solution_file_any_lang(
+    base_dir: &Path,
+    detail: &ProblemDetail,
+    preferred_lang: &str,
+) -> Option<PathBuf> {
+    if let Some(p) = find_existing_solution_file(base_dir, detail, preferred_lang) {
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    let mut found: Option<PathBuf> = None;
+    walk_solution_files_bfs(base_dir, |path| {
+        if let Some(meta) = read_file_head(&path, 4096).and_then(|h| parse_lc_file(&h)) {
+            if lc_meta_matches_problem(&meta, detail) && path.is_file() {
+                found = Some(path);
+                return true;
+            }
+        }
+        false
+    });
+    found
 }
 
 fn read_file_head(path: &Path, max_bytes: usize) -> Option<String> {
@@ -367,13 +411,13 @@ fn slug_to_camel(slug: &str) -> String {
 const MANAGED_YAML_MARKER: &str = "# Auto-generated by winc-leetcode";
 const MANAGED_CODE_MARKER: &str = "// Auto-generated by winc-leetcode";
 const MANAGED_JSON_MARKER: &str = "\"_managed_by\": \"winc-leetcode\"";
-const LSP_HELPER_DIR: &str = ".winc-leetcode";
+const LSP_HELPER_DIR: &str = ".winc-lc";
 const LSP_SUBDIR: &str = "lsp";
 const DATA_SUBDIR: &str = "data";
 const MAX_RUST_PROJECT_CRATES: usize = 150;
 
 /// Ensures the two-folder workspace metadata layout exists:
-/// `.winc-leetcode/lsp/` (regenerable LSP helpers) and `.winc-leetcode/data/` (user data).
+/// `.winc-lc/lsp/` (regenerable LSP helpers) and `.winc-lc/data/` (user data).
 fn ensure_winc_meta_dirs(base_dir: &Path) -> (PathBuf, PathBuf) {
     let meta = base_dir.join(LSP_HELPER_DIR);
     let lsp = meta.join(LSP_SUBDIR);
@@ -513,7 +557,7 @@ fn collect_rs_files(
 }
 
 /// Maintains a managed `rust-project.json` in `base_dir` mapping each standalone `*.rs` file
-/// (in root or subdirectories, excluding `.winc-leetcode`) to its own isolated crate so
+/// (in root or subdirectories, excluding `.winc-lc`) to its own isolated crate so
 /// `rust-analyzer` provides full stdlib completion & diagnostics without `Solution` collisions.
 /// Caps at the most recently modified `MAX_RUST_PROJECT_CRATES` files to stay fast at scale.
 /// Never runs when `Cargo.toml` exists or when the user wrote a custom `rust-project.json`.
@@ -577,7 +621,7 @@ fn ensure_rust_project_json(base_dir: &Path) {
 
 /// Ensures lightweight, non-invasive workspace LSP & linter config files exist in `base_dir`
 /// for each language (C/C++, Python, TS/JS, Rust, Go, Dart, Java), with all regenerable LSP
-/// helper assets isolated inside `.winc-leetcode/lsp/<lang>/` alongside `.winc-leetcode/data/`.
+/// helper assets isolated inside `.winc-lc/lsp/<lang>/` alongside `.winc-lc/data/`.
 /// Automatically upgrades files previously generated by winc-leetcode (preserving the managed
 /// marker), and NEVER overwrites user-customized config files.
 pub fn ensure_lsp_workspace_files(base_dir: &Path, lang_slug: &str) {
@@ -586,6 +630,11 @@ pub fn ensure_lsp_workspace_files(base_dir: &Path, lang_slug: &str) {
     }
     match lang_slug.trim().to_ascii_lowercase().as_str() {
         "cpp" | "c" => {
+            if base_dir.join("CMakeLists.txt").exists()
+                || base_dir.join("compile_commands.json").exists()
+            {
+                return;
+            }
             let (lsp_dir, _data_dir) = ensure_winc_meta_dirs(base_dir);
             let cpp_dir = lsp_dir.join("cpp");
             let prelude_path = cpp_dir.join("prelude.hpp");
@@ -599,7 +648,7 @@ pub fn ensure_lsp_workspace_files(base_dir: &Path, lang_slug: &str) {
                 "// Auto-generated by winc-leetcode so #include <bits/stdc++.h> works on all platforms.\n#pragma once\n#include \"../../prelude.hpp\" // IWYU pragma: export\n",
             );
 
-            // `compile_flags.txt` inside `.winc-leetcode/lsp/cpp/` anchors clangd's working
+            // `compile_flags.txt` inside `.winc-lc/lsp/cpp/` anchors clangd's working
             // directory so relative paths in `.clangd` work from root and any subdirectories.
             let compile_flags = cpp_dir.join("compile_flags.txt");
             if !compile_flags.exists() {
@@ -609,7 +658,7 @@ pub fn ensure_lsp_workspace_files(base_dir: &Path, lang_slug: &str) {
             let clangd_path = base_dir.join(".clangd");
             let clangd_yaml = r#"# Auto-generated by winc-leetcode (remove this line to customize).
 CompileFlags:
-  CompilationDatabase: .winc-leetcode/lsp/cpp
+  CompilationDatabase: .winc-lc/lsp/cpp
 Index:
   Background: Skip
 Diagnostics:
@@ -661,6 +710,11 @@ CompileFlags:
             write_or_upgrade_managed_file(&clangd_path, MANAGED_YAML_MARKER, clangd_yaml);
         }
         "python3" | "python" => {
+            // Never create pyrightconfig.json or ruff.toml in a project with pyproject.toml,
+            // because both standalone files override [tool.pyright] and [tool.ruff] settings.
+            if base_dir.join("pyproject.toml").exists() {
+                return;
+            }
             let (lsp_dir, _data_dir) = ensure_winc_meta_dirs(base_dir);
             let py_prelude = lsp_dir.join("python").join("_leetcode_prelude.py");
             write_or_upgrade_managed_file(&py_prelude, MANAGED_YAML_MARKER, PY_LEETCODE_PRELUDE);
@@ -668,10 +722,15 @@ CompileFlags:
             let pyright_cfg = base_dir.join("pyrightconfig.json");
             write_or_upgrade_managed_file(&pyright_cfg, MANAGED_CODE_MARKER, PYRIGHT_CONFIG_JSON);
 
-            let ruff_cfg = base_dir.join("ruff.toml");
-            write_or_upgrade_managed_file(&ruff_cfg, MANAGED_YAML_MARKER, RUFF_TOML);
+            if !base_dir.join(".ruff.toml").exists() {
+                let ruff_cfg = base_dir.join("ruff.toml");
+                write_or_upgrade_managed_file(&ruff_cfg, MANAGED_YAML_MARKER, RUFF_TOML);
+            }
         }
         "typescript" | "javascript" => {
+            if base_dir.join("package.json").exists() {
+                return;
+            }
             let (lsp_dir, _data_dir) = ensure_winc_meta_dirs(base_dir);
             let dts_path = lsp_dir.join("ts").join("leetcode.d.ts");
             write_or_upgrade_managed_file(&dts_path, MANAGED_CODE_MARKER, TS_LEETCODE_DTS);
@@ -688,8 +747,16 @@ CompileFlags:
             ensure_rust_project_json(base_dir);
         }
         "golang" => {
-            let _ = ensure_winc_meta_dirs(base_dir);
             let go_mod = base_dir.join("go.mod");
+            if go_mod.exists() {
+                let is_managed = std::fs::read_to_string(&go_mod)
+                    .map(|s| s.starts_with(MANAGED_CODE_MARKER))
+                    .unwrap_or(false);
+                if !is_managed {
+                    return;
+                }
+            }
+            let _ = ensure_winc_meta_dirs(base_dir);
             write_or_upgrade_managed_file(
                 &go_mod,
                 MANAGED_CODE_MARKER,
@@ -708,6 +775,12 @@ CompileFlags:
             );
         }
         "java" => {
+            if base_dir.join("pom.xml").exists()
+                || base_dir.join("build.gradle").exists()
+                || base_dir.join("build.gradle.kts").exists()
+            {
+                return;
+            }
             let _ = ensure_winc_meta_dirs(base_dir);
             let list_node = base_dir.join("ListNode.java");
             write_or_upgrade_managed_file(&list_node, MANAGED_CODE_MARKER, JAVA_LISTNODE);
@@ -751,39 +824,21 @@ fn is_same_or_descendant_dir(dir: &Path, ancestor: &Path) -> bool {
     false
 }
 
-fn has_lsp_workspace_marker(dir: &Path) -> bool {
-    [
-        LSP_HELPER_DIR,
-        ".clangd",
-        "pyrightconfig.json",
-        "ruff.toml",
-        "tsconfig.json",
-        "rust-project.json",
-        "Cargo.toml",
-        "go.mod",
-        "analysis_options.yaml",
-    ]
-    .iter()
-    .any(|m| dir.join(m).exists())
-}
-
-/// Resolves the solutions root directory for LSP configuration when opening a file that
-/// may reside in a grouped subfolder (`0001-0100/`, `easy/`, `cpp/`, `dp/`, etc.).
-/// Guarantees global LSP configs (`.clangd`, `.winc-leetcode/`, `tsconfig.json`, `go.mod`,
-/// `rust-project.json`, etc.) stay unique at the root instead of being duplicated per subfolder.
+/// Resolves the solutions root directory for LSP configuration when opening an `@lc` file.
+/// Returns `Some(root)` ONLY when the file resides inside `configured_solutions_dir` (or an
+/// existing `.winc-lc/` solutions root), and `None` for files in unrelated projects so
+/// opening an `@lc` file elsewhere never creates config files in another project.
 pub fn resolve_lsp_workspace_root(
     file_path: &Path,
     configured_solutions_dir: &Path,
-) -> PathBuf {
-    let Some(file_dir) = file_path.parent() else {
-        return configured_solutions_dir.to_path_buf();
-    };
+) -> Option<PathBuf> {
+    let file_dir = file_path.parent()?;
     if is_same_or_descendant_dir(file_dir, configured_solutions_dir) {
-        return configured_solutions_dir.to_path_buf();
+        return Some(configured_solutions_dir.to_path_buf());
     }
     if let (Ok(c_dir), Ok(c_cfg)) = (file_dir.canonicalize(), configured_solutions_dir.canonicalize()) {
         if c_dir.starts_with(&c_cfg) {
-            return configured_solutions_dir.to_path_buf();
+            return Some(configured_solutions_dir.to_path_buf());
         }
     }
     let mut cur = Some(file_dir);
@@ -791,12 +846,24 @@ pub fn resolve_lsp_workspace_root(
         let Some(dir) = cur else {
             break;
         };
-        if has_lsp_workspace_marker(dir) {
-            return dir.to_path_buf();
+        if dir.join(LSP_HELPER_DIR).is_dir() {
+            return Some(dir.to_path_buf());
+        }
+        // Stop climbing once we hit an independent project root boundary.
+        if dir.join(".git").exists()
+            || dir.join("pyproject.toml").exists()
+            || dir.join("Cargo.toml").exists()
+            || dir.join("CMakeLists.txt").exists()
+            || dir.join("package.json").exists()
+            || dir.join("pom.xml").exists()
+            || dir.join("build.gradle").exists()
+            || dir.join("build.gradle.kts").exists()
+        {
+            break;
         }
         cur = dir.parent();
     }
-    file_dir.to_path_buf()
+    None
 }
 
 /// Ensures per-directory LSP helpers for languages whose tooling resolves sibling types
@@ -1522,8 +1589,8 @@ __all__ = [
 
 const PYRIGHT_CONFIG_JSON: &str = r#"// Auto-generated by winc-leetcode (remove this line to customize).
 {
-  "extraPaths": [".winc-leetcode/lsp/python"],
-  "exclude": [".winc-leetcode"],
+  "extraPaths": [".winc-lc/lsp/python"],
+  "exclude": [".winc-lc"],
   "typeCheckingMode": "basic",
   "reportUnusedImport": "none",
   "reportUnusedVariable": "none",
@@ -1538,7 +1605,7 @@ const PYRIGHT_CONFIG_JSON: &str = r#"// Auto-generated by winc-leetcode (remove 
 "#;
 
 const RUFF_TOML: &str = r#"# Auto-generated by winc-leetcode (remove this line to customize).
-extend-exclude = [".winc-leetcode"]
+extend-exclude = [".winc-lc"]
 
 [lint]
 ignore = [
@@ -1595,8 +1662,8 @@ const TS_CONFIG_JSON: &str = r#"// Auto-generated by winc-leetcode (remove this 
     "noUnusedParameters": false,
     "noEmit": true
   },
-  "include": ["./**/*.ts", "./**/*.js", "./.winc-leetcode/lsp/ts/leetcode.d.ts"],
-  "exclude": ["node_modules", ".winc-leetcode/data", ".winc-leetcode/lsp/cpp", ".winc-leetcode/lsp/python"]
+  "include": ["./**/*.ts", "./**/*.js", "./.winc-lc/lsp/ts/leetcode.d.ts"],
+  "exclude": ["node_modules", ".winc-lc/data", ".winc-lc/lsp/cpp", ".winc-lc/lsp/python"]
 }
 "#;
 
@@ -1618,7 +1685,7 @@ type TreeNode struct {
 const DART_ANALYSIS_OPTIONS_YAML: &str = r#"# Auto-generated by winc-leetcode (remove this line to customize).
 analyzer:
   exclude:
-    - .winc-leetcode/**
+    - .winc-lc/**
   errors:
     unused_import: ignore
     unused_local_variable: ignore
@@ -1907,6 +1974,35 @@ int main() { return 0; }
 
         assert!(find_existing_solution_file(&dir, &detail, "rust").is_none());
 
+        // Cross-language lookup falls back to an existing @lc file in another language,
+        // ignores files tagged for another endpoint, and returns None once deleted.
+        let mut detail_us = detail.clone();
+        detail_us.endpoint = Endpoint::Com;
+        assert_eq!(find_existing_solution_file(&dir, &detail_us, "cpp"), None);
+        assert_eq!(
+            find_existing_solution_file_any_lang(&dir, &detail_us, "cpp"),
+            None
+        );
+
+        assert_eq!(
+            find_existing_solution_file_any_lang(&dir, &detail, "cpp"),
+            Some(existing.clone())
+        );
+        assert_eq!(
+            find_existing_solution_file_any_lang(&dir, &detail, "rust"),
+            Some(existing.clone())
+        );
+        std::fs::remove_file(&existing).unwrap();
+        assert_eq!(
+            find_existing_solution_file_any_lang(&dir, &detail, "cpp"),
+            Some(other_lang.clone())
+        );
+        std::fs::remove_file(&other_lang).unwrap();
+        assert_eq!(
+            find_existing_solution_file_any_lang(&dir, &detail, "cpp"),
+            None
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1916,11 +2012,11 @@ int main() { return 0; }
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        // 1. C/C++: .clangd (relative paths + Background: Skip) + .winc-leetcode/{lsp/cpp/*, data/}
+        // 1. C/C++: .clangd (relative paths + Background: Skip) + .winc-lc/{lsp/cpp/*, data/}
         ensure_lsp_workspace_files(&dir, "cpp");
         assert!(dir.join(".clangd").exists());
         assert!(!dir.join("compile_flags.txt").exists());
-        let meta = dir.join(".winc-leetcode");
+        let meta = dir.join(".winc-lc");
         let lsp = meta.join("lsp");
         let cpp_lsp = lsp.join("cpp");
         assert!(meta.join("data").is_dir());
@@ -1928,7 +2024,7 @@ int main() { return 0; }
         assert!(cpp_lsp.join("prelude.hpp").exists());
         assert!(cpp_lsp.join("include").join("bits").join("stdc++.h").exists());
         let clangd_text = std::fs::read_to_string(dir.join(".clangd")).unwrap();
-        assert!(clangd_text.contains("CompilationDatabase: .winc-leetcode/lsp/cpp"));
+        assert!(clangd_text.contains("CompilationDatabase: .winc-lc/lsp/cpp"));
         assert!(clangd_text.contains("Index:\n  Background: Skip"));
         assert!(clangd_text.contains("\n  PathMatch: "));
         assert!(clangd_text.contains("\n  Add:\n    - -std=c++20"));
@@ -1959,31 +2055,59 @@ int main() { return 0; }
             "# custom user config\n"
         );
 
-        // 2. Python: .winc-leetcode/lsp/python/_leetcode_prelude.py + pyrightconfig.json + ruff.toml
+        // 2. Python: .winc-lc/lsp/python/_leetcode_prelude.py + pyrightconfig.json + ruff.toml
         ensure_lsp_workspace_files(&dir, "python3");
         let py_prelude = std::fs::read_to_string(lsp.join("python").join("_leetcode_prelude.py")).unwrap();
         assert!(py_prelude.contains("class TreeNode:"));
         assert!(py_prelude.contains("__all__"));
         let pyright_cfg = std::fs::read_to_string(dir.join("pyrightconfig.json")).unwrap();
-        assert!(pyright_cfg.contains("\"extraPaths\": [\".winc-leetcode/lsp/python\"]"));
-        assert!(pyright_cfg.contains("\"exclude\": [\".winc-leetcode\"]"));
+        assert!(pyright_cfg.contains("\"extraPaths\": [\".winc-lc/lsp/python\"]"));
+        assert!(pyright_cfg.contains("\"exclude\": [\".winc-lc\"]"));
         assert!(pyright_cfg.contains("\"typeCheckingMode\": \"basic\""));
         assert!(pyright_cfg.contains("\"reportUnusedImport\": \"none\""));
         let ruff_cfg = std::fs::read_to_string(dir.join("ruff.toml")).unwrap();
-        assert!(ruff_cfg.contains("extend-exclude = [\".winc-leetcode\"]"));
+        assert!(ruff_cfg.contains("extend-exclude = [\".winc-lc\"]"));
         assert!(ruff_cfg.contains("\"N802\""));
         assert!(ruff_cfg.contains("\"F401\""));
 
-        // 3. TypeScript / JavaScript: tsconfig.json + .winc-leetcode/lsp/ts/leetcode.d.ts
+        // Never drop pyrightconfig.json or ruff.toml into a directory with pyproject.toml
+        let py_proj = dir.join("with_pyproject");
+        std::fs::create_dir_all(&py_proj).unwrap();
+        std::fs::write(py_proj.join("pyproject.toml"), "[tool.ruff]\nline-length = 100\n").unwrap();
+        ensure_lsp_workspace_files(&py_proj, "python3");
+        assert!(!py_proj.join("pyrightconfig.json").exists());
+        assert!(!py_proj.join("ruff.toml").exists());
+        assert!(!py_proj.join(".winc-lc").exists());
+
+        // 3. TypeScript / JavaScript: tsconfig.json + .winc-lc/lsp/ts/leetcode.d.ts
         ensure_lsp_workspace_files(&dir, "typescript");
         assert!(lsp.join("ts").join("leetcode.d.ts").exists());
         let ts_cfg = std::fs::read_to_string(dir.join("tsconfig.json")).unwrap();
         assert!(ts_cfg.contains("\"allowJs\": true"));
         assert!(ts_cfg.contains("\"strictNullChecks\": false"));
-        assert!(ts_cfg.contains("./.winc-leetcode/lsp/ts/leetcode.d.ts"));
-        assert!(ts_cfg.contains(".winc-leetcode/data"));
+        assert!(ts_cfg.contains("./.winc-lc/lsp/ts/leetcode.d.ts"));
+        assert!(ts_cfg.contains(".winc-lc/data"));
 
-        // 4. Rust: rust-project.json indexes standalone *.rs files (including subdirs), skips .winc-leetcode
+        // Never pollute existing Node/Go/Java projects
+        let js_proj = dir.join("with_pkg_json");
+        std::fs::create_dir_all(&js_proj).unwrap();
+        std::fs::write(js_proj.join("package.json"), "{\"name\":\"app\"}\n").unwrap();
+        ensure_lsp_workspace_files(&js_proj, "typescript");
+        assert!(!js_proj.join("tsconfig.json").exists());
+
+        let go_proj = dir.join("with_user_gomod");
+        std::fs::create_dir_all(&go_proj).unwrap();
+        std::fs::write(go_proj.join("go.mod"), "module example.com/app\n\ngo 1.22\n").unwrap();
+        ensure_lsp_workspace_files(&go_proj, "golang");
+        assert!(!go_proj.join("leetcode_types.go").exists());
+
+        let java_proj = dir.join("with_pom");
+        std::fs::create_dir_all(&java_proj).unwrap();
+        std::fs::write(java_proj.join("pom.xml"), "<project/>\n").unwrap();
+        ensure_lsp_workspace_files(&java_proj, "java");
+        assert!(!java_proj.join("ListNode.java").exists());
+
+        // 4. Rust: rust-project.json indexes standalone *.rs files (including subdirs), skips .winc-lc
         std::fs::write(dir.join("1.两数之和.rs"), "pub struct Solution;\n").unwrap();
         std::fs::create_dir_all(dir.join("dp")).unwrap();
         std::fs::write(dir.join("dp").join("104.二叉树的最大深度.rs"), "pub struct Solution;\n").unwrap();
@@ -2011,7 +2135,7 @@ int main() { return 0; }
         ensure_lsp_workspace_files(&dir, "dart");
         let dart_cfg = std::fs::read_to_string(dir.join("analysis_options.yaml")).unwrap();
         assert!(dart_cfg.contains("unused_import: ignore"));
-        assert!(dart_cfg.contains(".winc-leetcode/**"));
+        assert!(dart_cfg.contains(".winc-lc/**"));
 
         ensure_lsp_workspace_files(&dir, "java");
         assert!(dir.join("ListNode.java").exists());
@@ -2270,11 +2394,11 @@ int main() { return 0; }
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("dp")).unwrap();
         std::fs::create_dir_all(dir.join("0001-0100")).unwrap();
-        std::fs::create_dir_all(dir.join(".winc-leetcode").join("lsp").join("cpp")).unwrap();
+        std::fs::create_dir_all(dir.join(".winc-lc").join("lsp").join("cpp")).unwrap();
 
-        // Ignored file inside .winc-leetcode must never match
+        // Ignored file inside .winc-lc must never match
         std::fs::write(
-            dir.join(".winc-leetcode").join("lsp").join("cpp").join("322.ignored.cpp"),
+            dir.join(".winc-lc").join("lsp").join("cpp").join("322.ignored.cpp"),
             "/* @lc app=leetcode.cn id=322 lang=cpp */\n",
         )
         .unwrap();
@@ -2327,20 +2451,35 @@ int main() { return 0; }
             Some(real_1.clone())
         );
 
-        // LSP root resolution keeps .clangd & .winc-leetcode at root, never duplicating in subdirs
-        assert_eq!(resolve_lsp_workspace_root(&nested_322, &dir), dir);
-        assert_eq!(resolve_lsp_workspace_root(&real_1, &dir), dir);
+        // LSP root resolution keeps .clangd & .winc-lc at root, never duplicating in subdirs
+        assert_eq!(resolve_lsp_workspace_root(&nested_322, &dir), Some(dir.clone()));
+        assert_eq!(resolve_lsp_workspace_root(&real_1, &dir), Some(dir.clone()));
 
-        // Even when opened from an unconfigured external folder, walks up to existing root marker
-        let other_root = dir.join("external_ws");
+        // Existing external solutions root marked by `.winc-lc/` still resolves to that root
+        let other_root = dir.join("external_lc");
         let other_sub = other_root.join("0101-0200");
         std::fs::create_dir_all(&other_sub).unwrap();
-        std::fs::write(other_root.join(".clangd"), "# Auto-generated by winc-leetcode\n").unwrap();
+        std::fs::create_dir_all(other_root.join(".winc-lc")).unwrap();
         let other_file = other_sub.join("146.lru-缓存.cpp");
         assert_eq!(
             resolve_lsp_workspace_root(&other_file, &dir.join("unrelated_configured")),
-            other_root
+            Some(other_root)
         );
+
+        // Unrelated external project (even with pyproject.toml, or nested under another folder) must return None
+        let unrelated_proj = std::env::temp_dir().join(format!(
+            "winc_lc_foreign_py_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&unrelated_proj);
+        std::fs::create_dir_all(&unrelated_proj).unwrap();
+        std::fs::write(unrelated_proj.join("pyproject.toml"), "[project]\nname = \"app\"\n").unwrap();
+        let foreign_lc_file = unrelated_proj.join("1.two-sum.py");
+        assert_eq!(
+            resolve_lsp_workspace_root(&foreign_lc_file, &dir.join("unrelated_configured")),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&unrelated_proj);
 
         // Go & Java subdir helpers only appear in subdirs and Java only on demand
         let go_sub = dir.join("0001-0100");
@@ -2356,7 +2495,7 @@ int main() { return 0; }
         // C++ never duplicates .clangd inside subdirs
         ensure_lsp_subdir_files(&dir, &go_sub, "cpp", "class Solution {};");
         assert!(!go_sub.join(".clangd").exists());
-        assert!(!go_sub.join(".winc-leetcode").exists());
+        assert!(!go_sub.join(".winc-lc").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
