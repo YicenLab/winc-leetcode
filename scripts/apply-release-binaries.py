@@ -117,7 +117,8 @@ def main() -> int:
     binaries = load_binaries(args.binaries_json)
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
     apply_cross_platform_manifest(manifest, binaries)
-    args.manifest.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    with args.manifest.open("w", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
     print(f"Updated {args.manifest} with 6-target cross-platform main.binaries.")
     return 0
 

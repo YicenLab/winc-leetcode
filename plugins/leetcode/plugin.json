@@ -8,9 +8,14 @@
   "version": "0.1.0",
   "winc": ">=0.4.0",
   "license": "MIT",
-  "categories": ["tools"],
-  "platforms": ["windows"],
+  "categories": [
+    "tools"
+  ],
   "permissions": [
+    {
+      "kind": "process",
+      "command": "${plugin:dir}/.winc-bin/winc-leetcode"
+    },
     {
       "kind": "process",
       "command": "${plugin:dir}/.winc-bin/winc-leetcode.exe"
@@ -21,11 +26,17 @@
     }
   ],
   "main": {
-    "command": "${plugin:dir}/.winc-bin/winc-leetcode.exe",
+    "command": {
+      "macos": "${plugin:dir}/.winc-bin/winc-leetcode",
+      "linux": "${plugin:dir}/.winc-bin/winc-leetcode",
+      "windows": "${plugin:dir}/.winc-bin/winc-leetcode.exe"
+    },
     "files": [
       "icons/leetcode.svg"
     ],
-    "documents": ["*"],
+    "documents": [
+      "*"
+    ],
     "documentPatterns": [
       "*.rs",
       "*.cpp",
@@ -47,7 +58,44 @@
       "*.php",
       "*.dart",
       "*.sql"
-    ]
+    ],
+    "platforms": [
+      "macos",
+      "linux",
+      "windows"
+    ],
+    "binaries": {
+      "macos-arm64": {
+        "url": "https://github.com/YicenLab/winc-leetcode/releases/download/v0.1.0/leetcode-macos-arm64.zip",
+        "sha256": "4b6fe6cc382454127aa5d6f2aaf1b198b156394990840e09e8535e2c53977387",
+        "size": 2601067
+      },
+      "macos-x64": {
+        "url": "https://github.com/YicenLab/winc-leetcode/releases/download/v0.1.0/leetcode-macos-x64.zip",
+        "sha256": "a18508b6f03f3f366a073059c6266a67a53716105b2bbd465a4d9f09e564c4ee",
+        "size": 2779452
+      },
+      "linux-arm64": {
+        "url": "https://github.com/YicenLab/winc-leetcode/releases/download/v0.1.0/leetcode-linux-arm64.zip",
+        "sha256": "1bd328e150c1a811e84f388fab7018ef767083f8200c04457ad72df35b55fb3c",
+        "size": 2764693
+      },
+      "linux-x64": {
+        "url": "https://github.com/YicenLab/winc-leetcode/releases/download/v0.1.0/leetcode-linux-x64.zip",
+        "sha256": "c4f7930dd57ca38f470aab7b974007d8c7b63e39555dda6f79d7226097551fb3",
+        "size": 2917497
+      },
+      "windows-arm64": {
+        "url": "https://github.com/YicenLab/winc-leetcode/releases/download/v0.1.0/leetcode-windows-arm64.zip",
+        "sha256": "5fbd151425e3f74ff6d5e5863cac4c8874620639b976fc6e05d5d82b8ef1440e",
+        "size": 2914638
+      },
+      "windows-x64": {
+        "url": "https://github.com/YicenLab/winc-leetcode/releases/download/v0.1.0/leetcode-windows-x64.zip",
+        "sha256": "fb156718264a78ef0a5e17b5a3e569710f196cbaf91d00728ccdd85f3678b5d7",
+        "size": 3101370
+      }
+    }
   },
   "contributes": {
     "settings": [
@@ -56,7 +104,10 @@
         "title": "%setting.endpoint.title%",
         "description": "%setting.endpoint.description%",
         "type": "choice",
-        "options": ["leetcode-cn", "leetcode"],
+        "options": [
+          "leetcode-cn",
+          "leetcode"
+        ],
         "optionLabels": [
           "%setting.endpoint.cn%",
           "%setting.endpoint.com%"
@@ -68,7 +119,11 @@
         "title": "%setting.uiLanguage.title%",
         "description": "%setting.uiLanguage.description%",
         "type": "choice",
-        "options": ["auto", "zh-CN", "en-US"],
+        "options": [
+          "auto",
+          "zh-CN",
+          "en-US"
+        ],
         "optionLabels": [
           "%setting.uiLanguage.auto%",
           "%setting.uiLanguage.zhCn%",
@@ -132,7 +187,12 @@
         "title": "%setting.fileNameFormat.title%",
         "description": "%setting.fileNameFormat.description%",
         "type": "choice",
-        "options": ["id-title", "id-slug", "id-camel", "slug"],
+        "options": [
+          "id-title",
+          "id-slug",
+          "id-camel",
+          "slug"
+        ],
         "optionLabels": [
           "%setting.fileNameFormat.idTitle%",
           "%setting.fileNameFormat.idSlug%",
@@ -146,7 +206,12 @@
         "title": "%setting.fileFolderMode.title%",
         "description": "%setting.fileFolderMode.description%",
         "type": "choice",
-        "options": ["none", "bucket100", "difficulty", "language"],
+        "options": [
+          "none",
+          "bucket100",
+          "difficulty",
+          "language"
+        ],
         "optionLabels": [
           "%setting.fileFolderMode.none%",
           "%setting.fileFolderMode.bucket100%",
@@ -174,7 +239,10 @@
         "title": "%setting.loginMethod.title%",
         "description": "%setting.loginMethod.description%",
         "type": "choice",
-        "options": ["browser", "cookie"],
+        "options": [
+          "browser",
+          "cookie"
+        ],
         "optionLabels": [
           "%setting.loginMethod.browser%",
           "%setting.loginMethod.cookie%"
@@ -186,7 +254,11 @@
         "title": "%setting.browserAction.title%",
         "description": "%setting.browserAction.description%",
         "type": "choice",
-        "options": ["login-cn", "login-com", "logout"],
+        "options": [
+          "login-cn",
+          "login-com",
+          "logout"
+        ],
         "optionLabels": [
           "%setting.browserAction.loginCn%",
           "%setting.browserAction.loginCom%",
@@ -194,8 +266,13 @@
         ],
         "discover": {
           "command": {
-            "command": "${plugin:dir}/.winc-bin/winc-leetcode.exe",
-            "args": ["--discover-auth"],
+            "command": {
+              "default": "${plugin:dir}/.winc-bin/winc-leetcode",
+              "windows": "${plugin:dir}/.winc-bin/winc-leetcode.exe"
+            },
+            "args": [
+              "--discover-auth"
+            ],
             "shell": false
           }
         },
@@ -235,8 +312,15 @@
       {
         "id": "browser-login",
         "title": "%command.browserLogin.title%",
-        "command": "${plugin:dir}/.winc-bin/winc-leetcode.exe",
-        "args": ["--browser-login", "${setting:endpoint}", "${setting:browserPath}"],
+        "command": {
+          "default": "${plugin:dir}/.winc-bin/winc-leetcode",
+          "windows": "${plugin:dir}/.winc-bin/winc-leetcode.exe"
+        },
+        "args": [
+          "--browser-login",
+          "${setting:endpoint}",
+          "${setting:browserPath}"
+        ],
         "shell": false,
         "in": "background"
       }
@@ -258,43 +342,64 @@
     "menus": [
       {
         "command": "main:yicenlab.leetcode.test",
-        "where": ["editor", "tab"],
+        "where": [
+          "editor",
+          "tab"
+        ],
         "title": "%menu.test.title%",
         "icon": "winc:test"
       },
       {
         "command": "main:yicenlab.leetcode.submit",
-        "where": ["editor", "tab"],
+        "where": [
+          "editor",
+          "tab"
+        ],
         "title": "%menu.submit.title%",
         "icon": "winc:upload"
       },
       {
         "command": "main:yicenlab.leetcode.preview",
-        "where": ["editor", "tab"],
+        "where": [
+          "editor",
+          "tab"
+        ],
         "title": "%menu.preview.title%",
         "icon": "winc:markdown"
       },
       {
         "command": "main:yicenlab.leetcode.search",
-        "where": ["editor", "project"],
+        "where": [
+          "editor",
+          "project"
+        ],
         "title": "%menu.search.title%",
         "icon": "winc:search"
       },
       {
         "command": "main:yicenlab.leetcode.daily",
-        "where": ["editor", "project"],
+        "where": [
+          "editor",
+          "project"
+        ],
         "title": "%menu.daily.title%",
         "icon": "winc:clock"
       },
       {
         "command": "main:yicenlab.leetcode.sign_in",
-        "where": ["editor", "project"],
+        "where": [
+          "editor",
+          "project"
+        ],
         "title": "%menu.signIn.title%",
         "icon": "winc:key"
       },
       {
         "command": "main:yicenlab.leetcode.switch_endpoint",
-        "where": ["editor", "project"],
+        "where": [
+          "editor",
+          "project"
+        ],
         "title": "%menu.switchEndpoint.title%",
         "icon": "winc:globe"
       }
