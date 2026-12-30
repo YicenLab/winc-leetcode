@@ -1,0 +1,179 @@
+name: Release Native Binaries
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  BIN_NAME: winc-leetcode
+  PLUGIN_DIR: leetcode
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    outputs:
+      name: ${{ steps.name.outputs.name }}
+    steps:
+      - id: name
+        env:
+          INPUT: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          name="${INPUT:-$REF_NAME}"
+          case "$name" in
+            v?*) ;;
+            *) echo "Tag must start with v: $name" >&2; exit 1 ;;
+          esac
+          case "$name" in
+            *[!0-9A-Za-z._-]*) echo "Tag has unsupported characters: $name" >&2; exit 1 ;;
+          esac
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: tag
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - name: macos-x64
+            os: macos-latest
+            target: x86_64-apple-darwin
+          - name: linux-x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - name: linux-arm64
+            os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - name: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: windows-arm64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target "${{ matrix.target }}" --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build release binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            export MACOSX_DEPLOYMENT_TARGET=12.0
+          fi
+          cargo build --release --target "$TARGET"
+      - name: Package ZIP
+        env:
+          TARGET: ${{ matrix.target }}
+          TARGET_NAME: ${{ matrix.name }}
+        run: |
+          ext=""
+          if [ "$RUNNER_OS" = Windows ]; then ext=".exe"; fi
+          mkdir -p stage dist
+          cp "target/$TARGET/release/${BIN_NAME}${ext}" "stage/${BIN_NAME}${ext}"
+          zip="dist/${PLUGIN_DIR}-${TARGET_NAME}.zip"
+          root="$PWD"
+          if [ "$RUNNER_OS" = Windows ]; then
+            pwsh -NoProfile -Command "Compress-Archive -Path 'stage/*' -DestinationPath '$zip'"
+          else
+            chmod +x "stage/${BIN_NAME}"
+            (cd stage && zip -q -r "$root/$zip" .)
+            unzip -Z "$zip" "${BIN_NAME}" | grep -q '^-rwx' || {
+              echo "$zip does not preserve executable bit on ${BIN_NAME}" >&2
+              exit 1
+            }
+          fi
+          ls -la dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zip-${{ matrix.name }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    needs: [tag, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: zip-*
+          path: dist
+          merge-multiple: true
+      - name: Generate main.binaries manifest snippet
+        env:
+          TAG: ${{ needs.tag.outputs.name }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os
+
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          order = [
+              "macos-arm64",
+              "macos-x64",
+              "linux-arm64",
+              "linux-x64",
+              "windows-arm64",
+              "windows-x64",
+          ]
+          binaries = {}
+          for key in order:
+              fname = f"leetcode-{key}.zip"
+              path = os.path.join("dist", fname)
+              with open(path, "rb") as f:
+                  data = f.read()
+              binaries[key] = {
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{fname}",
+                  "sha256": hashlib.sha256(data).hexdigest(),
+                  "size": len(data),
+              }
+
+          out = json.dumps({"binaries": binaries}, indent=2)
+          with open("dist/binaries.json", "w", encoding="utf-8") as f:
+              f.write(out + "\n")
+
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as s:
+                  s.write(f"## Winc `main.binaries` for `{tag}`\n\n")
+                  s.write("Apply directly to `plugins/leetcode/plugin.json`:\n\n")
+                  s.write(f"```bash\ngh release download {tag} -p binaries.json --clobber\n")
+                  s.write("python3 scripts/apply-release-binaries.py binaries.json\n")
+                  s.write("winc plugin check plugins/leetcode\n```\n\n")
+                  s.write(f"```json\n{out}\n```\n")
+          print(out)
+          PY
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.tag.outputs.name }}
+        run: |
+          gh release create "$TAG" dist/*.zip dist/binaries.json \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$TAG" \
+            --generate-notes

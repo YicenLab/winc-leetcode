@@ -1,0 +1,1834 @@
+use anyhow::{anyhow, Context, Result};
+use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE, COOKIE, ORIGIN, REFERER, USER_AGENT};
+use reqwest::Client;
+use serde_json::{json, Value};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::models::{
+    CodeSnippet, DailyChallenge, Difficulty, DifficultyCounts, Endpoint, JudgeResult,
+    ProblemDetail, ProblemStatus, ProblemSummary, SolutionArticle, SolutionSummary,
+    StudyPlanDetail, StudyPlanSubGroup, StudyPlanSummary, TagCategoryGroup, TopicTag,
+    TopicTagInfo, UserProgressCounts, UserSession,
+};
+
+const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+#[derive(Clone)]
+pub struct LeetCodeApi {
+    http: Client,
+}
+
+impl LeetCodeApi {
+    pub fn new() -> Result<Self> {
+        let http = Client::builder()
+            .user_agent(BROWSER_UA)
+            .timeout(Duration::from_secs(25))
+            .connect_timeout(Duration::from_secs(12))
+            .build()
+            .context("failed to build HTTP client")?;
+        Ok(Self { http })
+    }
+
+    fn build_headers(&self, endpoint: Endpoint, session: Option<&UserSession>, referer: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(USER_AGENT, HeaderValue::from_static(BROWSER_UA));
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let ref_url = referer.unwrap_or(endpoint.base_url());
+        if let Ok(v) = HeaderValue::from_str(ref_url) {
+            headers.insert(REFERER, v);
+        }
+        if let Ok(v) = HeaderValue::from_str(endpoint.base_url()) {
+            headers.insert(ORIGIN, v);
+        }
+        if let Some(sess) = session {
+            if !sess.cookie_header.is_empty() {
+                if let Ok(v) = HeaderValue::from_str(&sess.cookie_header) {
+                    headers.insert(COOKIE, v);
+                }
+            }
+            if !sess.csrf_token.is_empty() {
+                if let Ok(v) = HeaderValue::from_str(&sess.csrf_token) {
+                    headers.insert("x-csrftoken", v);
+                }
+            }
+        }
+        headers
+    }
+
+    async fn graphql(
+        &self,
+        endpoint: Endpoint,
+        session: Option<&UserSession>,
+        operation_name: Option<&str>,
+        query: &str,
+        variables: Value,
+    ) -> Result<Value> {
+        let mut body = serde_json::Map::new();
+        if let Some(op) = operation_name {
+            body.insert("operationName".to_string(), json!(op));
+        }
+        body.insert("query".to_string(), json!(query));
+        body.insert("variables".to_string(), variables);
+
+        let headers = self.build_headers(endpoint, session, Some(endpoint.base_url()));
+
+        let mut last_err = None;
+        for attempt in 0..3 {
+            let resp = self
+                .http
+                .post(endpoint.graphql_url())
+                .headers(headers.clone())
+                .json(&Value::Object(body.clone()))
+                .send()
+                .await;
+
+            match resp {
+                Ok(r) => {
+                    let status = r.status();
+                    let text = r.text().await.unwrap_or_default();
+                    if status.as_u16() == 429 && attempt < 2 {
+                        tokio::time::sleep(Duration::from_millis(800 * (attempt as u64 + 1))).await;
+                        continue;
+                    }
+                    if !status.is_success() {
+                        let snippet: String = text.chars().take(300).collect();
+                        return Err(anyhow!(
+                            "LeetCode GraphQL HTTP {} on {}: {}",
+                            status.as_u16(),
+                            endpoint.short_label(),
+                            snippet
+                        ));
+                    }
+                    let parsed: Value = serde_json::from_str(&text)
+                        .with_context(|| format!("invalid GraphQL JSON from {}", endpoint.short_label()))?;
+                    if let Some(errors) = parsed.get("errors").and_then(|e| e.as_array()) {
+                        if !errors.is_empty() && parsed.get("data").map(|d| d.is_null()).unwrap_or(true) {
+                            let msg = errors[0]
+                                .get("message")
+                                .and_then(|m| m.as_str())
+                                .unwrap_or("GraphQL error");
+                            return Err(anyhow!("LeetCode GraphQL error: {msg}"));
+                        }
+                    }
+                    return Ok(parsed);
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 2 {
+                        tokio::time::sleep(Duration::from_millis(500 * (attempt as u64 + 1))).await;
+                    }
+                }
+            }
+        }
+
+        Err(anyhow!(
+            "Network request to {} failed: {}",
+            endpoint.base_url(),
+            last_err.unwrap()
+        ))
+    }
+
+    /// Parse raw user cookie input (full Cookie header, key=value pairs, or bare LEETCODE_SESSION),
+    /// fetch missing csrftoken if needed, and validate via GraphQL `userStatus`.
+    pub async fn sign_in_with_cookie(
+        &self,
+        endpoint: Endpoint,
+        raw_cookie: &str,
+        zh: bool,
+    ) -> Result<UserSession> {
+        let (mut cookie_header, mut csrf_token) = parse_cookie_input(raw_cookie, zh)?;
+
+        if csrf_token.is_empty() {
+            if let Ok(fetched_csrf) = self.fetch_csrf_token(endpoint, &cookie_header).await {
+                if !fetched_csrf.is_empty() {
+                    csrf_token = fetched_csrf.clone();
+                    if !cookie_header.contains("csrftoken=") {
+                        cookie_header.push_str(&format!("; csrftoken={fetched_csrf}"));
+                    }
+                }
+            }
+        }
+
+        let probe_session = UserSession {
+            endpoint,
+            username: String::new(),
+            is_premium: false,
+            cookie_header: cookie_header.clone(),
+            csrf_token: csrf_token.clone(),
+        };
+
+        let (signed_in, username, is_premium) = self.check_user_status(endpoint, &probe_session).await?;
+        if !signed_in || username.is_empty() {
+            let site = endpoint.display_name_for(zh);
+            return Err(anyhow!(if zh {
+                format!("Cookie 无效或已过期，未能识别 {site} 登录态。请重新从浏览器开发者工具复制完整 Cookie（需包含 LEETCODE_SESSION）。")
+            } else {
+                format!("Invalid or expired Cookie for {site}. Please copy a fresh Cookie header containing LEETCODE_SESSION from browser DevTools.")
+            }));
+        }
+
+        Ok(UserSession {
+            endpoint,
+            username,
+            is_premium,
+            cookie_header,
+            csrf_token,
+        })
+    }
+
+    async fn fetch_csrf_token(&self, endpoint: Endpoint, cookie_header: &str) -> Result<String> {
+        let mut headers = HeaderMap::new();
+        headers.insert(USER_AGENT, HeaderValue::from_static(BROWSER_UA));
+        if let Ok(v) = HeaderValue::from_str(cookie_header) {
+            headers.insert(COOKIE, v);
+        }
+        let resp = self
+            .http
+            .get(format!("{}/problemset/", endpoint.base_url()))
+            .headers(headers)
+            .send()
+            .await?;
+
+        for val in resp.headers().get_all(reqwest::header::SET_COOKIE) {
+            if let Ok(s) = val.to_str() {
+                if let Some(rest) = s.strip_prefix("csrftoken=") {
+                    let token = rest.split(';').next().unwrap_or("").trim();
+                    if !token.is_empty() {
+                        return Ok(token.to_string());
+                    }
+                }
+            }
+        }
+        Ok(String::new())
+    }
+
+    pub async fn check_user_status(
+        &self,
+        endpoint: Endpoint,
+        session: &UserSession,
+    ) -> Result<(bool, String, bool)> {
+        let q = "query globalData { userStatus { isSignedIn username isPremium } }";
+        let resp = self
+            .graphql(endpoint, Some(session), Some("globalData"), q, json!({}))
+            .await?;
+        let status = &resp["data"]["userStatus"];
+        let is_signed_in = status
+            .get("isSignedIn")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let username = status
+            .get("username")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let is_premium = status
+            .get("isPremium")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        Ok((is_signed_in, username, is_premium))
+    }
+
+    pub async fn fetch_daily(
+        &self,
+        endpoint: Endpoint,
+        session: Option<&UserSession>,
+    ) -> Result<DailyChallenge> {
+        match endpoint {
+            Endpoint::Cn => {
+                let q = r#"
+query questionOfToday {
+  todayRecord {
+    date
+    userStatus
+    question {
+      questionId
+      questionFrontendId
+      title
+      translatedTitle
+      titleSlug
+      difficulty
+    }
+  }
+}
+"#;
+                let resp = self
+                    .graphql(endpoint, session, Some("questionOfToday"), q, json!({}))
+                    .await?;
+                let rec = resp["data"]["todayRecord"]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .ok_or_else(|| anyhow!("Empty todayRecord from leetcode.cn"))?;
+                let qn = &rec["question"];
+                Ok(DailyChallenge {
+                    date: rec["date"].as_str().unwrap_or("").to_string(),
+                    user_status: rec["userStatus"].as_str().map(|s| s.to_string()),
+                    question_id: qn["questionId"].as_str().unwrap_or("").to_string(),
+                    frontend_id: qn["questionFrontendId"].as_str().unwrap_or("").to_string(),
+                    title: qn["title"].as_str().unwrap_or("").to_string(),
+                    translated_title: qn["translatedTitle"].as_str().map(|s| s.to_string()),
+                    title_slug: qn["titleSlug"].as_str().unwrap_or("").to_string(),
+                    difficulty: Difficulty::from_str_loose(qn["difficulty"].as_str().unwrap_or("Medium")),
+                })
+            }
+            Endpoint::Com => {
+                let q = r#"
+query questionOfToday {
+  activeDailyCodingChallengeQuestion {
+    date
+    userStatus
+    question {
+      questionId
+      questionFrontendId
+      title
+      titleSlug
+      difficulty
+    }
+  }
+}
+"#;
+                let resp = self
+                    .graphql(endpoint, session, Some("questionOfToday"), q, json!({}))
+                    .await?;
+                let rec = &resp["data"]["activeDailyCodingChallengeQuestion"];
+                if rec.is_null() {
+                    return Err(anyhow!("Empty activeDailyCodingChallengeQuestion from leetcode.com"));
+                }
+                let qn = &rec["question"];
+                Ok(DailyChallenge {
+                    date: rec["date"].as_str().unwrap_or("").to_string(),
+                    user_status: rec["userStatus"].as_str().map(|s| s.to_string()),
+                    question_id: qn["questionId"].as_str().unwrap_or("").to_string(),
+                    frontend_id: qn["questionFrontendId"].as_str().unwrap_or("").to_string(),
+                    title: qn["title"].as_str().unwrap_or("").to_string(),
+                    translated_title: None,
+                    title_slug: qn["titleSlug"].as_str().unwrap_or("").to_string(),
+                    difficulty: Difficulty::from_str_loose(qn["difficulty"].as_str().unwrap_or("Medium")),
+                })
+            }
+        }
+    }
+
+    /// Fetches exact server-side Easy / Medium / Hard problem totals in one GraphQL call.
+    pub async fn fetch_difficulty_counts(
+        &self,
+        endpoint: Endpoint,
+        session: Option<&UserSession>,
+    ) -> Result<DifficultyCounts> {
+        let query = match endpoint {
+            Endpoint::Cn => {
+                r#"
+query difficultyCounts {
+  easy: problemsetQuestionList(categorySlug: "", limit: 1, skip: 0, filters: { difficulty: EASY }) { total }
+  medium: problemsetQuestionList(categorySlug: "", limit: 1, skip: 0, filters: { difficulty: MEDIUM }) { total }
+  hard: problemsetQuestionList(categorySlug: "", limit: 1, skip: 0, filters: { difficulty: HARD }) { total }
+}
+"#
+            }
+            Endpoint::Com => {
+                r#"
+query difficultyCounts {
+  easy: questionList(categorySlug: "", limit: 1, skip: 0, filters: { difficulty: EASY }) { total: totalNum }
+  medium: questionList(categorySlug: "", limit: 1, skip: 0, filters: { difficulty: MEDIUM }) { total: totalNum }
+  hard: questionList(categorySlug: "", limit: 1, skip: 0, filters: { difficulty: HARD }) { total: totalNum }
+}
+"#
+            }
+        };
+
+        let resp = self
+            .graphql(endpoint, session, Some("difficultyCounts"), query, json!({}))
+            .await?;
+        let data = &resp["data"];
+        Ok(DifficultyCounts {
+            easy: data["easy"]["total"].as_u64().unwrap_or(0) as usize,
+            medium: data["medium"]["total"].as_u64().unwrap_or(0) as usize,
+            hard: data["hard"]["total"].as_u64().unwrap_or(0) as usize,
+        })
+    }
+
+    /// Fetches exact server-side user progress (solved, tried, and solved by difficulty) in one call.
+    pub async fn fetch_user_progress(
+        &self,
+        endpoint: Endpoint,
+        session: &UserSession,
+    ) -> Result<UserProgressCounts> {
+        let query = match endpoint {
+            Endpoint::Cn => {
+                r#"
+query userProgressCounts {
+  ac: problemsetQuestionList(categorySlug: "", limit: 1, skip: 0, filters: { status: AC }) { total }
+  tried: problemsetQuestionList(categorySlug: "", limit: 1, skip: 0, filters: { status: TRIED }) { total }
+  easyAc: problemsetQuestionList(categorySlug: "", limit: 1, skip: 0, filters: { status: AC, difficulty: EASY }) { total }
+  medAc: problemsetQuestionList(categorySlug: "", limit: 1, skip: 0, filters: { status: AC, difficulty: MEDIUM }) { total }
+  hardAc: problemsetQuestionList(categorySlug: "", limit: 1, skip: 0, filters: { status: AC, difficulty: HARD }) { total }
+}
+"#
+            }
+            Endpoint::Com => {
+                r#"
+query userProgressCounts {
+  ac: questionList(categorySlug: "", limit: 1, skip: 0, filters: { status: AC }) { total: totalNum }
+  tried: questionList(categorySlug: "", limit: 1, skip: 0, filters: { status: TRIED }) { total: totalNum }
+  easyAc: questionList(categorySlug: "", limit: 1, skip: 0, filters: { status: AC, difficulty: EASY }) { total: totalNum }
+  medAc: questionList(categorySlug: "", limit: 1, skip: 0, filters: { status: AC, difficulty: MEDIUM }) { total: totalNum }
+  hardAc: questionList(categorySlug: "", limit: 1, skip: 0, filters: { status: AC, difficulty: HARD }) { total: totalNum }
+}
+"#
+            }
+        };
+
+        let resp = self
+            .graphql(endpoint, Some(session), Some("userProgressCounts"), query, json!({}))
+            .await?;
+        let data = &resp["data"];
+        Ok(UserProgressCounts {
+            solved: data["ac"]["total"].as_u64().unwrap_or(0) as usize,
+            tried: data["tried"]["total"].as_u64().unwrap_or(0) as usize,
+            easy_solved: data["easyAc"]["total"].as_u64().unwrap_or(0) as usize,
+            medium_solved: data["medAc"]["total"].as_u64().unwrap_or(0) as usize,
+            hard_solved: data["hardAc"]["total"].as_u64().unwrap_or(0) as usize,
+        })
+    }
+
+    /// Fetches official topic tag groups (CN: 7 groups / 71 tags with counts; COM: all official tags).
+    pub async fn fetch_topic_tag_groups(
+        &self,
+        endpoint: Endpoint,
+        session: Option<&UserSession>,
+    ) -> Result<Vec<TagCategoryGroup>> {
+        match endpoint {
+            Endpoint::Cn => {
+                let q = r#"
+query questionTagTypeWithTags {
+  questionTagTypeWithTags {
+    name
+    transName
+    tagRelation {
+      questionNum
+      tag {
+        name
+        slug
+        nameTranslated
+      }
+    }
+  }
+}
+"#;
+                let resp = self
+                    .graphql(endpoint, session, Some("questionTagTypeWithTags"), q, json!({}))
+                    .await?;
+                let arr = resp["data"]["questionTagTypeWithTags"]
+                    .as_array()
+                    .ok_or_else(|| anyhow!("Empty questionTagTypeWithTags"))?;
+
+                let mut groups = Vec::with_capacity(arr.len());
+                for g in arr {
+                    let name = g["name"].as_str().unwrap_or("").to_string();
+                    let trans = g["transName"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| s.to_string());
+                    let mut tags = Vec::new();
+                    if let Some(rels) = g["tagRelation"].as_array() {
+                        for r in rels {
+                            let t = &r["tag"];
+                            let slug = t["slug"].as_str().unwrap_or("").to_string();
+                            if slug.is_empty() {
+                                continue;
+                            }
+                            let qnum = r["questionNum"].as_u64().map(|n| n as usize);
+                            tags.push(TopicTagInfo {
+                                name: t["name"].as_str().unwrap_or(&slug).to_string(),
+                                translated_name: t["nameTranslated"]
+                                    .as_str()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .map(|s| s.to_string()),
+                                slug,
+                                question_num: qnum,
+                            });
+                        }
+                    }
+                    tags.sort_by(|a, b| {
+                        b.question_num
+                            .unwrap_or(0)
+                            .cmp(&a.question_num.unwrap_or(0))
+                            .then_with(|| a.slug.cmp(&b.slug))
+                    });
+                    if !tags.is_empty() {
+                        groups.push(TagCategoryGroup {
+                            name,
+                            translated_name: trans,
+                            tags,
+                        });
+                    }
+                }
+                Ok(groups)
+            }
+            Endpoint::Com => {
+                let q = r#"
+query questionTopicTags {
+  questionTopicTags {
+    edges {
+      node {
+        name
+        slug
+      }
+    }
+  }
+}
+"#;
+                let resp = self
+                    .graphql(endpoint, session, Some("questionTopicTags"), q, json!({}))
+                    .await?;
+                let edges = resp["data"]["questionTopicTags"]["edges"]
+                    .as_array()
+                    .ok_or_else(|| anyhow!("Empty questionTopicTags"))?;
+
+                let mut tags = Vec::with_capacity(edges.len());
+                for e in edges {
+                    let n = &e["node"];
+                    let slug = n["slug"].as_str().unwrap_or("").to_string();
+                    if slug.is_empty() {
+                        continue;
+                    }
+                    tags.push(TopicTagInfo {
+                        name: n["name"].as_str().unwrap_or(&slug).to_string(),
+                        translated_name: None,
+                        slug,
+                        question_num: None,
+                    });
+                }
+                Ok(vec![TagCategoryGroup {
+                    name: "All Topics".to_string(),
+                    translated_name: Some("全部标签".to_string()),
+                    tags,
+                }])
+            }
+        }
+    }
+
+    /// Fetches available official LeetCode study plans (filtering out VIP-only plans unless user is premium).
+    pub async fn fetch_official_study_plans(
+        &self,
+        endpoint: Endpoint,
+        session: Option<&UserSession>,
+    ) -> Result<Vec<StudyPlanSummary>> {
+        let q_cats = "query studyPlanV2Catalogs { studyPlanV2Catalogs { slug name } }";
+        let resp = self
+            .graphql(endpoint, session, Some("studyPlanV2Catalogs"), q_cats, json!({}))
+            .await?;
+        let cats = resp["data"]["studyPlanV2Catalogs"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+
+        let is_premium = session.map(|s| s.is_premium).unwrap_or(false);
+        let q_plans = r#"
+query studyPlansV2ByCatalog($catalogSlug: String!) {
+  studyPlansV2ByCatalog(catalogSlug: $catalogSlug, offset: 0, limit: 50) {
+    total
+    studyPlans {
+      slug
+      name
+      questionNum
+      premiumOnly
+    }
+  }
+}
+"#;
+
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for c in cats {
+            let Some(cat_slug) = c["slug"].as_str() else {
+                continue;
+            };
+            if let Ok(r) = self
+                .graphql(
+                    endpoint,
+                    session,
+                    Some("studyPlansV2ByCatalog"),
+                    q_plans,
+                    json!({ "catalogSlug": cat_slug }),
+                )
+                .await
+            {
+                if let Some(arr) = r["data"]["studyPlansV2ByCatalog"]["studyPlans"].as_array() {
+                    for p in arr {
+                        let slug = p["slug"].as_str().unwrap_or("").to_string();
+                        let premium_only = p["premiumOnly"].as_bool().unwrap_or(false);
+                        if slug.is_empty() || (premium_only && !is_premium) || !seen.insert(slug.clone()) {
+                            continue;
+                        }
+                        out.push(StudyPlanSummary {
+                            slug,
+                            name: p["name"].as_str().unwrap_or("").to_string(),
+                            question_num: p["questionNum"].as_u64().unwrap_or(0) as usize,
+                            premium_only,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fetches a study plan's full subgroup structure and questions (e.g., Hot 100 / Top Interview 150).
+    pub async fn fetch_study_plan_detail(
+        &self,
+        endpoint: Endpoint,
+        session: Option<&UserSession>,
+        plan_slug: &str,
+        zh: bool,
+    ) -> Result<StudyPlanDetail> {
+        let query = match endpoint {
+            Endpoint::Cn => {
+                r#"
+query studyPlanV2Detail($slug: String!) {
+  studyPlanV2Detail(planSlug: $slug) {
+    slug
+    name
+    questionNum
+    premiumOnly
+    planSubGroups {
+      slug
+      name
+      questionNum
+      questions {
+        questionFrontendId
+        title
+        titleSlug
+        translatedTitle
+        difficulty
+        paidOnly
+        status
+      }
+    }
+  }
+}
+"#
+            }
+            Endpoint::Com => {
+                r#"
+query studyPlanV2Detail($slug: String!) {
+  studyPlanV2Detail(planSlug: $slug) {
+    slug
+    name
+    questionNum
+    premiumOnly
+    planSubGroups {
+      slug
+      name
+      questionNum
+      questions {
+        questionFrontendId
+        title
+        titleSlug
+        difficulty
+        paidOnly
+        status
+      }
+    }
+  }
+}
+"#
+            }
+        };
+
+        let resp = self
+            .graphql(
+                endpoint,
+                session,
+                Some("studyPlanV2Detail"),
+                query,
+                json!({ "slug": plan_slug }),
+            )
+            .await?;
+        let det = &resp["data"]["studyPlanV2Detail"];
+        if det.is_null() {
+            return Err(anyhow!(if zh {
+                format!("未找到题单 '{plan_slug}'（请检查 slug 或站点是否正确）")
+            } else {
+                format!("Study plan '{plan_slug}' not found (check slug or active endpoint)")
+            }));
+        }
+
+        let mut sub_groups = Vec::new();
+        if let Some(sgs) = det["planSubGroups"].as_array() {
+            for sg in sgs {
+                let mut questions = Vec::new();
+                if let Some(qs) = sg["questions"].as_array() {
+                    for item in qs {
+                        let slug = item["titleSlug"].as_str().unwrap_or("").to_string();
+                        if slug.is_empty() {
+                            continue;
+                        }
+                        questions.push(ProblemSummary {
+                            frontend_id: item["questionFrontendId"].as_str().unwrap_or("").to_string(),
+                            title: item["title"].as_str().unwrap_or("").to_string(),
+                            title_cn: item["translatedTitle"]
+                                .as_str()
+                                .filter(|s| !s.trim().is_empty())
+                                .map(|s| s.to_string()),
+                            title_slug: slug,
+                            difficulty: Difficulty::from_str_loose(
+                                item["difficulty"].as_str().unwrap_or("Medium"),
+                            ),
+                            ac_rate: 0.0,
+                            paid_only: item["paidOnly"].as_bool().unwrap_or(false),
+                            status: ProblemStatus::from_api(item["status"].as_str()),
+                            topic_tags: Vec::new(),
+                        });
+                    }
+                }
+                if !questions.is_empty() {
+                    sub_groups.push(StudyPlanSubGroup {
+                        slug: sg["slug"].as_str().unwrap_or("").to_string(),
+                        name: sg["name"].as_str().unwrap_or("").to_string(),
+                        questions,
+                    });
+                }
+            }
+        }
+
+        let total_q = det["questionNum"]
+            .as_u64()
+            .map(|n| n as usize)
+            .unwrap_or_else(|| sub_groups.iter().map(|g| g.questions.len()).sum());
+
+        Ok(StudyPlanDetail {
+            slug: det["slug"].as_str().unwrap_or(plan_slug).to_string(),
+            name: det["name"].as_str().unwrap_or(plan_slug).to_string(),
+            question_num: total_q,
+            premium_only: det["premiumOnly"].as_bool().unwrap_or(false),
+            sub_groups,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_problem_list(
+        &self,
+        endpoint: Endpoint,
+        session: Option<&UserSession>,
+        skip: usize,
+        limit: usize,
+        search_keywords: Option<&str>,
+        difficulty_filter: Option<Difficulty>,
+        status_filter: Option<ProblemStatus>,
+        tag_filter: Option<&str>,
+    ) -> Result<(usize, Vec<ProblemSummary>)> {
+        let mut filters = serde_json::Map::new();
+        if let Some(kw) = search_keywords {
+            let trimmed = kw.trim();
+            if !trimmed.is_empty() {
+                filters.insert("searchKeywords".to_string(), json!(trimmed));
+            }
+        }
+        if let Some(diff) = difficulty_filter {
+            let d = match diff {
+                Difficulty::Easy => "EASY",
+                Difficulty::Medium => "MEDIUM",
+                Difficulty::Hard => "HARD",
+            };
+            filters.insert("difficulty".to_string(), json!(d));
+        }
+        if let Some(st) = status_filter {
+            let s = match st {
+                ProblemStatus::Solved => "AC",
+                ProblemStatus::Attempted => "TRIED",
+                ProblemStatus::Todo => "NOT_STARTED",
+            };
+            filters.insert("status".to_string(), json!(s));
+        }
+        if let Some(tag) = tag_filter {
+            let trimmed = tag.trim();
+            if !trimmed.is_empty() {
+                filters.insert("tags".to_string(), json!([trimmed]));
+            }
+        }
+
+        let variables = json!({
+            "categorySlug": "",
+            "limit": limit,
+            "skip": skip,
+            "filters": Value::Object(filters)
+        });
+
+        let query = match endpoint {
+            Endpoint::Cn => {
+                r#"
+query problemsetQuestionList($categorySlug: String, $limit: Int, $skip: Int, $filters: QuestionListFilterInput) {
+  problemsetQuestionList(categorySlug: $categorySlug, limit: $limit, skip: $skip, filters: $filters) {
+    total
+    questions {
+      frontendQuestionId
+      title
+      titleCn
+      titleSlug
+      difficulty
+      acRate
+      paidOnly
+      status
+      topicTags {
+        name
+        nameTranslated
+        slug
+      }
+    }
+  }
+}
+"#
+            }
+            Endpoint::Com => {
+                r#"
+query problemsetQuestionList($categorySlug: String, $limit: Int, $skip: Int, $filters: QuestionListFilterInput) {
+  problemsetQuestionList: questionList(categorySlug: $categorySlug, limit: $limit, skip: $skip, filters: $filters) {
+    total: totalNum
+    questions: data {
+      frontendQuestionId: questionFrontendId
+      title
+      titleSlug
+      difficulty
+      acRate
+      paidOnly: isPaidOnly
+      status
+      topicTags {
+        name
+        slug
+      }
+    }
+  }
+}
+"#
+            }
+        };
+
+        let resp = self
+            .graphql(endpoint, session, Some("problemsetQuestionList"), query, variables)
+            .await?;
+        let list = &resp["data"]["problemsetQuestionList"];
+        let total = list["total"].as_u64().unwrap_or(0) as usize;
+        let arr = list["questions"]
+            .as_array()
+            .ok_or_else(|| anyhow!("Missing questions array in problemsetQuestionList"))?;
+
+        let mut problems = Vec::with_capacity(arr.len());
+        for item in arr {
+            let raw_ac = item["acRate"].as_f64().unwrap_or(0.0);
+            let ac_rate = if endpoint == Endpoint::Cn && raw_ac <= 1.0 {
+                raw_ac * 100.0
+            } else {
+                raw_ac
+            };
+            let tags = item["topicTags"]
+                .as_array()
+                .map(|ts| {
+                    ts.iter()
+                        .map(|t| TopicTag {
+                            name: t["name"].as_str().unwrap_or("").to_string(),
+                            translated_name: t["nameTranslated"]
+                                .as_str()
+                                .or_else(|| t["translatedName"].as_str())
+                                .map(|s| s.to_string()),
+                            slug: t["slug"].as_str().unwrap_or("").to_string(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            problems.push(ProblemSummary {
+                frontend_id: item["frontendQuestionId"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string(),
+                title: item["title"].as_str().unwrap_or("").to_string(),
+                title_cn: item["titleCn"].as_str().map(|s| s.to_string()),
+                title_slug: item["titleSlug"].as_str().unwrap_or("").to_string(),
+                difficulty: Difficulty::from_str_loose(
+                    item["difficulty"].as_str().unwrap_or("Medium"),
+                ),
+                ac_rate,
+                paid_only: item["paidOnly"].as_bool().unwrap_or(false),
+                status: ProblemStatus::from_api(item["status"].as_str()),
+                topic_tags: tags,
+            });
+        }
+
+        Ok((total, problems))
+    }
+
+    pub async fn fetch_problem_detail(
+        &self,
+        endpoint: Endpoint,
+        session: Option<&UserSession>,
+        title_slug: &str,
+        zh: bool,
+    ) -> Result<ProblemDetail> {
+        let query = match endpoint {
+            Endpoint::Cn => {
+                r#"
+query questionData($titleSlug: String!) {
+  question(titleSlug: $titleSlug) {
+    questionId
+    questionFrontendId
+    title
+    translatedTitle
+    titleSlug
+    difficulty
+    content
+    translatedContent
+    sampleTestCase
+    exampleTestcases
+    codeSnippets {
+      lang
+      langSlug
+      code
+    }
+    hints
+    topicTags {
+      name
+      translatedName
+      slug
+    }
+    stats
+    likes
+    dislikes
+  }
+}
+"#
+            }
+            Endpoint::Com => {
+                r#"
+query questionData($titleSlug: String!) {
+  question(titleSlug: $titleSlug) {
+    questionId
+    questionFrontendId
+    title
+    titleSlug
+    difficulty
+    content
+    sampleTestCase
+    exampleTestcases
+    codeSnippets {
+      lang
+      langSlug
+      code
+    }
+    hints
+    topicTags {
+      name
+      slug
+    }
+    stats
+    likes
+    dislikes
+  }
+}
+"#
+            }
+        };
+
+        let resp = self
+            .graphql(
+                endpoint,
+                session,
+                Some("questionData"),
+                query,
+                json!({ "titleSlug": title_slug }),
+            )
+            .await?;
+
+        let q = &resp["data"]["question"];
+        if q.is_null() {
+            return Err(anyhow!(if zh {
+                format!("题目不存在或需要会员权限: {title_slug}")
+            } else {
+                format!("Problem not found or requires Premium: {title_slug}")
+            }));
+        }
+
+        let stats_val: Value = q["stats"]
+            .as_str()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or(Value::Null);
+
+        let snippets = q["codeSnippets"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .map(|s| CodeSnippet {
+                        lang: s["lang"].as_str().unwrap_or("").to_string(),
+                        lang_slug: s["langSlug"].as_str().unwrap_or("").to_string(),
+                        code: s["code"].as_str().unwrap_or("").to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let hints = q["hints"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|h| h.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let tags = q["topicTags"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .map(|t| TopicTag {
+                        name: t["name"].as_str().unwrap_or("").to_string(),
+                        translated_name: t["translatedName"].as_str().map(|s| s.to_string()),
+                        slug: t["slug"].as_str().unwrap_or("").to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(ProblemDetail {
+            question_id: q["questionId"].as_str().unwrap_or("").to_string(),
+            frontend_id: q["questionFrontendId"].as_str().unwrap_or("").to_string(),
+            title: q["title"].as_str().unwrap_or("").to_string(),
+            translated_title: q["translatedTitle"].as_str().map(|s| s.to_string()),
+            title_slug: q["titleSlug"].as_str().unwrap_or(title_slug).to_string(),
+            difficulty: Difficulty::from_str_loose(q["difficulty"].as_str().unwrap_or("Medium")),
+            content: q["content"].as_str().map(|s| s.to_string()),
+            translated_content: q["translatedContent"].as_str().map(|s| s.to_string()),
+            sample_test_case: q["sampleTestCase"].as_str().unwrap_or("").to_string(),
+            example_testcases: q["exampleTestcases"].as_str().unwrap_or("").to_string(),
+            code_snippets: snippets,
+            hints,
+            topic_tags: tags,
+            likes: q["likes"].as_i64().unwrap_or(0),
+            dislikes: q["dislikes"].as_i64().unwrap_or(0),
+            ac_rate_text: stats_val["acRate"].as_str().unwrap_or("-").to_string(),
+            total_accepted: stats_val["totalAccepted"].as_str().unwrap_or("-").to_string(),
+            total_submission: stats_val["totalSubmission"].as_str().unwrap_or("-").to_string(),
+            endpoint,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_solution_list(
+        &self,
+        endpoint: Endpoint,
+        session: Option<&UserSession>,
+        question_slug: &str,
+        order_idx: usize,
+        lang_tag: Option<&str>,
+        user_input: Option<&str>,
+        skip: usize,
+        first: usize,
+    ) -> Result<(usize, Vec<SolutionSummary>)> {
+        let tag_slugs: Vec<String> = lang_tag
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| vec![s.to_string()])
+            .unwrap_or_default();
+        let search_kw = user_input
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        match endpoint {
+            Endpoint::Cn => {
+                let order_by = match order_idx {
+                    1 => "MOST_UPVOTE",
+                    2 => "MOST_RECENT",
+                    _ => "DEFAULT",
+                };
+                let query = r#"
+query questionSolutionArticles($questionSlug: String!, $first: Int, $skip: Int, $orderBy: SolutionArticleOrderBy, $tagSlugs: [String!], $userInput: String) {
+  questionSolutionArticles(questionSlug: $questionSlug, first: $first, skip: $skip, orderBy: $orderBy, tagSlugs: $tagSlugs, userInput: $userInput) {
+    totalNum
+    edges {
+      node {
+        slug
+        title
+        summary
+        hitCount
+        byLeetcode
+        author {
+          username
+          profile { realName }
+        }
+        reactionsV2 {
+          count
+          reactionType
+        }
+        tags {
+          name
+          nameTranslated
+          slug
+        }
+      }
+    }
+  }
+}
+"#;
+                let resp = self
+                    .graphql(
+                        endpoint,
+                        session,
+                        Some("questionSolutionArticles"),
+                        query,
+                        json!({
+                            "questionSlug": question_slug,
+                            "first": first,
+                            "skip": skip,
+                            "orderBy": order_by,
+                            "tagSlugs": tag_slugs,
+                            "userInput": search_kw
+                        }),
+                    )
+                    .await?;
+                let container = &resp["data"]["questionSolutionArticles"];
+                let total = container["totalNum"].as_u64().unwrap_or(0) as usize;
+                let edges = container["edges"].as_array().cloned().unwrap_or_default();
+                let mut list = Vec::with_capacity(edges.len());
+                for e in edges {
+                    let n = &e["node"];
+                    let upvotes = n["reactionsV2"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter(|r| {
+                                    r["reactionType"].as_str() == Some("UPVOTE")
+                                        || r["reactionType"].as_str() == Some("AWESOME")
+                                })
+                                .filter_map(|r| r["count"].as_i64())
+                                .sum()
+                        })
+                        .unwrap_or(0);
+                    let author = n["author"]["profile"]["realName"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| n["author"]["username"].as_str())
+                        .unwrap_or("LeetCode")
+                        .to_string();
+                    let tags = n["tags"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|t| {
+                                    t["nameTranslated"]
+                                        .as_str()
+                                        .filter(|s| !s.trim().is_empty())
+                                        .or_else(|| t["name"].as_str())
+                                        .map(|s| s.to_string())
+                                })
+                                .take(5)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    list.push(SolutionSummary {
+                        slug: n["slug"].as_str().unwrap_or("").to_string(),
+                        topic_id: None,
+                        title: n["title"].as_str().unwrap_or("").to_string(),
+                        summary: n["summary"].as_str().unwrap_or("").to_string(),
+                        author,
+                        by_leetcode: n["byLeetcode"].as_bool().unwrap_or(false),
+                        upvotes,
+                        hit_count: n["hitCount"].as_i64().unwrap_or(0),
+                        tags,
+                    });
+                }
+                Ok((total, list))
+            }
+            Endpoint::Com => {
+                let order_by = match order_idx {
+                    1 => "MOST_VOTES",
+                    2 => "MOST_RECENT",
+                    _ => "HOT",
+                };
+                let query = r#"
+query ugcArticleSolutionArticles($questionSlug: String!, $orderBy: ArticleOrderByEnum, $first: Int, $skip: Int, $tagSlugs: [String!], $userInput: String) {
+  ugcArticleSolutionArticles(questionSlug: $questionSlug, orderBy: $orderBy, first: $first, skip: $skip, tagSlugs: $tagSlugs, userInput: $userInput) {
+    totalNum
+    edges {
+      node {
+        topicId
+        slug
+        title
+        summary
+        hitCount
+        isLeetcode
+        reactions {
+          count
+          reactionType
+        }
+        author { userName }
+        tags { name slug }
+      }
+    }
+  }
+}
+"#;
+                let resp = self
+                    .graphql(
+                        endpoint,
+                        session,
+                        Some("ugcArticleSolutionArticles"),
+                        query,
+                        json!({
+                            "questionSlug": question_slug,
+                            "orderBy": order_by,
+                            "first": first,
+                            "skip": skip,
+                            "tagSlugs": tag_slugs,
+                            "userInput": search_kw
+                        }),
+                    )
+                    .await?;
+                let container = &resp["data"]["ugcArticleSolutionArticles"];
+                let total = container["totalNum"].as_u64().unwrap_or(0) as usize;
+                let edges = container["edges"].as_array().cloned().unwrap_or_default();
+                let mut list = Vec::with_capacity(edges.len());
+                for e in edges {
+                    let n = &e["node"];
+                    let topic_id = n.get("topicId").and_then(|v| match v {
+                        Value::Number(num) => Some(num.to_string()),
+                        Value::String(s) => Some(s.clone()),
+                        _ => None,
+                    });
+                    let upvotes = n["reactions"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter(|r| r["reactionType"].as_str() == Some("UPVOTE"))
+                                .filter_map(|r| r["count"].as_i64())
+                                .sum()
+                        })
+                        .unwrap_or(0);
+                    let tags = n["tags"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|t| t["name"].as_str().map(|s| s.to_string()))
+                                .take(5)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    list.push(SolutionSummary {
+                        slug: n["slug"].as_str().unwrap_or("").to_string(),
+                        topic_id,
+                        title: n["title"].as_str().unwrap_or("").to_string(),
+                        summary: n["summary"].as_str().unwrap_or("").to_string(),
+                        author: n["author"]["userName"]
+                            .as_str()
+                            .unwrap_or("LeetCode")
+                            .to_string(),
+                        by_leetcode: n["isLeetcode"].as_bool().unwrap_or(false),
+                        upvotes,
+                        hit_count: n["hitCount"].as_i64().unwrap_or(0),
+                        tags,
+                    });
+                }
+                Ok((total, list))
+            }
+        }
+    }
+
+    pub async fn fetch_solution_article(
+        &self,
+        endpoint: Endpoint,
+        session: Option<&UserSession>,
+        question_slug: &str,
+        summary: &SolutionSummary,
+        zh: bool,
+    ) -> Result<SolutionArticle> {
+        match endpoint {
+            Endpoint::Cn => {
+                let query = r#"
+query solutionDetailArticle($slug: String!) {
+  solutionArticle(slug: $slug) {
+    slug
+    title
+    content
+    byLeetcode
+    author {
+      username
+      profile { realName }
+    }
+    reactionsV2 { count reactionType }
+    tags { name nameTranslated slug }
+  }
+}
+"#;
+                let resp = self
+                    .graphql(
+                        endpoint,
+                        session,
+                        Some("solutionDetailArticle"),
+                        query,
+                        json!({ "slug": summary.slug }),
+                    )
+                    .await?;
+                let art = &resp["data"]["solutionArticle"];
+                if art.is_null() {
+                    return Err(anyhow!(if zh {
+                        "题解不存在或需要登录查看"
+                    } else {
+                        "Solution not found or requires sign-in"
+                    }));
+                }
+                let content = art["content"].as_str().unwrap_or("").to_string();
+                let author = art["author"]["profile"]["realName"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| art["author"]["username"].as_str())
+                    .unwrap_or(&summary.author)
+                    .to_string();
+                Ok(SolutionArticle {
+                    slug: summary.slug.clone(),
+                    topic_id: None,
+                    title: art["title"]
+                        .as_str()
+                        .unwrap_or(&summary.title)
+                        .to_string(),
+                    author,
+                    by_leetcode: art["byLeetcode"]
+                        .as_bool()
+                        .unwrap_or(summary.by_leetcode),
+                    upvotes: summary.upvotes,
+                    tags: summary.tags.clone(),
+                    content,
+                    web_url: summary.web_url(endpoint, question_slug),
+                })
+            }
+            Endpoint::Com => {
+                let query = r#"
+query ugcArticleSolutionArticle($slug: String, $topicId: ID) {
+  ugcArticleSolutionArticle(slug: $slug, topicId: $topicId) {
+    topicId
+    slug
+    title
+    content
+    author { userName }
+  }
+}
+"#;
+                let resp = self
+                    .graphql(
+                        endpoint,
+                        session,
+                        Some("ugcArticleSolutionArticle"),
+                        query,
+                        json!({
+                            "slug": summary.slug,
+                            "topicId": summary.topic_id
+                        }),
+                    )
+                    .await?;
+                let art = &resp["data"]["ugcArticleSolutionArticle"];
+                if art.is_null() {
+                    return Err(anyhow!("Solution article not found or requires Premium"));
+                }
+                let content = art["content"].as_str().unwrap_or("").to_string();
+                Ok(SolutionArticle {
+                    slug: summary.slug.clone(),
+                    topic_id: summary.topic_id.clone(),
+                    title: art["title"]
+                        .as_str()
+                        .unwrap_or(&summary.title)
+                        .to_string(),
+                    author: art["author"]["userName"]
+                        .as_str()
+                        .unwrap_or(&summary.author)
+                        .to_string(),
+                    by_leetcode: summary.by_leetcode,
+                    upvotes: summary.upvotes,
+                    tags: summary.tags.clone(),
+                    content,
+                    web_url: summary.web_url(endpoint, question_slug),
+                })
+            }
+        }
+    }
+
+    pub async fn find_slug_by_frontend_id(
+        &self,
+        endpoint: Endpoint,
+        session: Option<&UserSession>,
+        frontend_id: &str,
+    ) -> Result<Option<String>> {
+        let (_, list) = self
+            .fetch_problem_list(endpoint, session, 0, 20, Some(frontend_id), None, None, None)
+            .await?;
+        let target = frontend_id.trim();
+        for p in &list {
+            if p.frontend_id.eq_ignore_ascii_case(target) {
+                return Ok(Some(p.title_slug.clone()));
+            }
+        }
+        Ok(list.into_iter().next().map(|p| p.title_slug))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_test(
+        &self,
+        endpoint: Endpoint,
+        session: &UserSession,
+        detail: &ProblemDetail,
+        lang: &str,
+        typed_code: &str,
+        data_input: &str,
+        zh: bool,
+    ) -> Result<JudgeResult> {
+        let url = format!(
+            "{}/problems/{}/interpret_solution/",
+            endpoint.base_url(),
+            detail.title_slug
+        );
+        let referer = format!("{}/problems/{}/", endpoint.base_url(), detail.title_slug);
+        let mut headers = self.build_headers(endpoint, Some(session), Some(&referer));
+        headers.insert("x-requested-with", HeaderValue::from_static("XMLHttpRequest"));
+
+        let payload = json!({
+            "lang": lang,
+            "question_id": detail.question_id,
+            "typed_code": typed_code,
+            "data_input": data_input
+        });
+
+        let resp = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .json(&payload)
+            .send()
+            .await
+            .context("Failed to send interpret_solution request")?;
+
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let err_detail = extract_http_error(&text, zh);
+            return Err(anyhow!(if zh {
+                format!("运行测试失败 (HTTP {}): {}", status.as_u16(), err_detail)
+            } else {
+                format!("Test run failed (HTTP {}): {}", status.as_u16(), err_detail)
+            }));
+        }
+        let body: Value = serde_json::from_str(&text).context("Invalid interpret_solution JSON")?;
+        let interpret_id = body
+            .get("interpret_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("Missing interpret_id in response: {text}"))?;
+
+        self.poll_check(
+            endpoint,
+            session,
+            interpret_id,
+            false,
+            detail,
+            lang,
+            Some(data_input),
+            zh,
+        )
+        .await
+    }
+
+    pub async fn submit_solution(
+        &self,
+        endpoint: Endpoint,
+        session: &UserSession,
+        detail: &ProblemDetail,
+        lang: &str,
+        typed_code: &str,
+        zh: bool,
+    ) -> Result<JudgeResult> {
+        let url = format!(
+            "{}/problems/{}/submit/",
+            endpoint.base_url(),
+            detail.title_slug
+        );
+        let referer = format!("{}/problems/{}/", endpoint.base_url(), detail.title_slug);
+        let mut headers = self.build_headers(endpoint, Some(session), Some(&referer));
+        headers.insert("x-requested-with", HeaderValue::from_static("XMLHttpRequest"));
+
+        let payload = json!({
+            "lang": lang,
+            "question_id": detail.question_id,
+            "typed_code": typed_code
+        });
+
+        let resp = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .json(&payload)
+            .send()
+            .await
+            .context("Failed to send submit request")?;
+
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let err_detail = extract_http_error(&text, zh);
+            return Err(anyhow!(if zh {
+                format!("提交代码失败 (HTTP {}): {}", status.as_u16(), err_detail)
+            } else {
+                format!("Submission failed (HTTP {}): {}", status.as_u16(), err_detail)
+            }));
+        }
+        let body: Value = serde_json::from_str(&text).context("Invalid submit JSON")?;
+        let sub_id = match body.get("submission_id") {
+            Some(Value::Number(n)) => n.to_string(),
+            Some(Value::String(s)) => s.clone(),
+            _ => return Err(anyhow!("Missing submission_id in response: {text}")),
+        };
+
+        self.poll_check(endpoint, session, &sub_id, true, detail, lang, None, zh)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn poll_check(
+        &self,
+        endpoint: Endpoint,
+        session: &UserSession,
+        check_id: &str,
+        is_submit: bool,
+        detail: &ProblemDetail,
+        lang: &str,
+        custom_input: Option<&str>,
+        zh: bool,
+    ) -> Result<JudgeResult> {
+        let url = format!("{}/submissions/detail/{}/check/", endpoint.base_url(), check_id);
+        let referer = format!("{}/problems/{}/", endpoint.base_url(), detail.title_slug);
+        let headers = self.build_headers(endpoint, Some(session), Some(&referer));
+
+        for attempt in 0..45 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(900)).await;
+            }
+            let resp = self.http.get(&url).headers(headers.clone()).send().await?;
+            if !resp.status().is_success() {
+                continue;
+            }
+            let val: Value = resp.json().await?;
+            let state = val
+                .get("state")
+                .and_then(|v| v.as_str())
+                .unwrap_or("PENDING")
+                .to_string();
+            if state == "PENDING" || state == "STARTED" {
+                continue;
+            }
+
+            let status_code = val.get("status_code").and_then(|v| v.as_i64()).unwrap_or(-1);
+            let status_msg = val
+                .get("status_msg")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&state)
+                .to_string();
+            let run_success = val
+                .get("run_success")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(status_code == 10);
+            let correct_answer = val.get("correct_answer").and_then(|v| v.as_bool());
+
+            let status_runtime = val
+                .get("status_runtime")
+                .and_then(|v| v.as_str())
+                .unwrap_or("N/A")
+                .to_string();
+            let runtime_percentile = val.get("runtime_percentile").and_then(|v| v.as_f64());
+            let status_memory = val
+                .get("status_memory")
+                .and_then(|v| v.as_str())
+                .unwrap_or("N/A")
+                .to_string();
+            let memory_percentile = val.get("memory_percentile").and_then(|v| v.as_f64());
+
+            let total_correct = val.get("total_correct").and_then(|v| v.as_i64());
+            let total_testcases = val.get("total_testcases").and_then(|v| v.as_i64());
+
+            let compile_error = val
+                .get("compile_error")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            let full_compile_error = val
+                .get("full_compile_error")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            let runtime_error = val
+                .get("runtime_error")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            let full_runtime_error = val
+                .get("full_runtime_error")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+
+            let last_testcase = val
+                .get("last_testcase")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .or_else(|| custom_input.map(|s| s.to_string()));
+            let input_formatted = val
+                .get("input_formatted")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+
+            let code_output = extract_string_list(val.get("code_answer").or_else(|| val.get("code_output")));
+            let expected_output = extract_string_list(
+                val.get("expected_code_answer")
+                    .or_else(|| val.get("expected_output")),
+            );
+            let std_output = extract_string_list(
+                val.get("std_output_list")
+                    .or_else(|| val.get("std_output")),
+            );
+
+            let submission_id = val
+                .get("submission_id")
+                .and_then(|v| match v {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                })
+                .or_else(|| Some(check_id.to_string()));
+
+            return Ok(JudgeResult {
+                is_submit,
+                problem_id: detail.frontend_id.clone(),
+                problem_slug: detail.title_slug.clone(),
+                problem_title: detail.display_title_for(zh).to_string(),
+                lang: lang.to_string(),
+                state,
+                status_code,
+                status_msg,
+                run_success,
+                correct_answer,
+                status_runtime,
+                runtime_percentile,
+                status_memory,
+                memory_percentile,
+                total_correct,
+                total_testcases,
+                compile_error,
+                full_compile_error,
+                runtime_error,
+                full_runtime_error,
+                last_testcase,
+                input_formatted,
+                code_output,
+                expected_output,
+                std_output,
+                submission_id,
+                timestamp: current_time_label(),
+            });
+        }
+
+        Err(anyhow!(if zh {
+            "判题轮询超时，请稍后在力扣网页端查看提交记录"
+        } else {
+            "Judge polling timed out; please check your submission history on LeetCode"
+        }))
+    }
+
+    /// Downloads a remote problem/solution image for Winc's `winc/putImage` native display.
+    /// Enforces a 2.5 MiB safety cap so base64 JSON stays well within Winc's 4 MiB message limit.
+    pub async fn fetch_image_bytes(&self, url: &str) -> Result<(&'static str, Vec<u8>)> {
+        let referer = if url.contains("leetcode.cn") || url.contains("leetcode-cn.com") {
+            "https://leetcode.cn/"
+        } else {
+            "https://leetcode.com/"
+        };
+        let resp = self
+            .http
+            .get(url)
+            .header(reqwest::header::REFERER, referer)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(anyhow!("HTTP {} fetching image {}", resp.status(), url));
+        }
+
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        let bytes = resp.bytes().await?.to_vec();
+        if bytes.is_empty() {
+            return Err(anyhow!("Empty image body"));
+        }
+        if bytes.len() > 2_500_000 {
+            return Err(anyhow!("Image exceeds 2.5 MiB limit"));
+        }
+
+        let mime = detect_image_mime(&bytes, &content_type, url)
+            .ok_or_else(|| anyhow!("Unsupported image format for {url}"))?;
+        Ok((mime, bytes))
+    }
+}
+
+fn detect_image_mime(bytes: &[u8], content_type: &str, url: &str) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    let head = std::str::from_utf8(&bytes[..bytes.len().min(256)]).unwrap_or("");
+    if head.contains("<svg") || content_type.contains("image/svg") {
+        return Some("image/svg+xml");
+    }
+    if content_type.contains("image/png") {
+        return Some("image/png");
+    }
+    if content_type.contains("image/jpeg") || content_type.contains("image/jpg") {
+        return Some("image/jpeg");
+    }
+    if content_type.contains("image/gif") {
+        return Some("image/gif");
+    }
+    if content_type.contains("image/webp") {
+        return Some("image/webp");
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.contains(".png") {
+        Some("image/png")
+    } else if lower.contains(".jpg") || lower.contains(".jpeg") {
+        Some("image/jpeg")
+    } else if lower.contains(".gif") {
+        Some("image/gif")
+    } else if lower.contains(".webp") {
+        Some("image/webp")
+    } else if lower.contains(".svg") {
+        Some("image/svg+xml")
+    } else {
+        None
+    }
+}
+
+fn extract_string_list(val: Option<&Value>) -> Vec<String> {
+    match val {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect(),
+        Some(Value::String(s)) if !s.is_empty() => vec![s.clone()],
+        _ => Vec::new(),
+    }
+}
+
+fn extract_http_error(body: &str, zh: bool) -> String {
+    if let Ok(v) = serde_json::from_str::<Value>(body) {
+        if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+            return err.to_string();
+        }
+        if let Some(detail) = v.get("detail").and_then(|e| e.as_str()) {
+            return detail.to_string();
+        }
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        if zh {
+            "请确认已登录且 Cookie 未过期，或稍后重试".to_string()
+        } else {
+            "Please verify you are signed in with a valid Cookie, or try again later".to_string()
+        }
+    } else {
+        trimmed.chars().take(240).collect()
+    }
+}
+
+pub fn parse_cookie_input(raw: &str, zh: bool) -> Result<(String, String)> {
+    let mut cleaned = raw.trim().replace(['\r', '\n'], "; ");
+    if let Some(rest) = cleaned
+        .strip_prefix("Cookie:")
+        .or_else(|| cleaned.strip_prefix("cookie:"))
+    {
+        cleaned = rest.trim().to_string();
+    }
+
+    if cleaned.is_empty() {
+        return Err(anyhow!(if zh {
+            "Cookie 不能为空"
+        } else {
+            "Cookie cannot be empty"
+        }));
+    }
+
+    // If the user pasted only the bare LEETCODE_SESSION value without '='
+    if !cleaned.contains('=') {
+        return Ok((format!("LEETCODE_SESSION={cleaned}"), String::new()));
+    }
+
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut has_session = false;
+    let mut csrf = String::new();
+
+    for part in cleaned.split(';') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = p.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("LEETCODE_SESSION") && !val.is_empty() {
+                has_session = true;
+                pairs.push(("LEETCODE_SESSION".to_string(), val.to_string()));
+            } else if key.eq_ignore_ascii_case("csrftoken") && !val.is_empty() {
+                csrf = val.to_string();
+                pairs.push(("csrftoken".to_string(), val.to_string()));
+            } else if !key.is_empty() {
+                pairs.push((key.to_string(), val.to_string()));
+            }
+        }
+    }
+
+    if !has_session {
+        return Err(anyhow!(if zh {
+            "未在输入中找到 LEETCODE_SESSION。请从浏览器 F12 Network 的任意力扣请求头中复制完整 Cookie。"
+        } else {
+            "LEETCODE_SESSION not found. Please copy the full Cookie header from browser DevTools Network tab."
+        }));
+    }
+
+    let cookie_header = pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    Ok((cookie_header, csrf))
+}
+
+pub fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn current_time_label() -> String {
+    let secs = now_epoch_secs();
+    // Simple UTC+8 HH:MM:SS display without pulling chrono crate
+    let day_secs = (secs + 8 * 3600) % 86400;
+    let h = day_secs / 3600;
+    let m = (day_secs % 3600) / 60;
+    let s = day_secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}

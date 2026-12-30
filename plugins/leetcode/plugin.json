@@ -1,0 +1,325 @@
+{
+  "$schema": "https://winc.si/schema/plugin.schema.json",
+  "manifestVersion": 1,
+  "type": "code",
+  "id": "yicenlab.leetcode",
+  "name": "%plugin.name%",
+  "description": "%plugin.description%",
+  "version": "0.1.0",
+  "winc": ">=0.4.0",
+  "license": "MIT",
+  "categories": ["tools"],
+  "platforms": ["windows"],
+  "permissions": [
+    {
+      "kind": "process",
+      "command": "${plugin:dir}/.winc-bin/winc-leetcode.exe"
+    },
+    {
+      "kind": "file",
+      "scope": "all"
+    }
+  ],
+  "main": {
+    "command": "${plugin:dir}/.winc-bin/winc-leetcode.exe",
+    "files": [
+      "icons/leetcode.svg"
+    ],
+    "documents": ["*"],
+    "documentPatterns": [
+      "*.rs",
+      "*.cpp",
+      "*.cc",
+      "*.cxx",
+      "*.c",
+      "*.h",
+      "*.hpp",
+      "*.py",
+      "*.java",
+      "*.js",
+      "*.ts",
+      "*.go",
+      "*.cs",
+      "*.rb",
+      "*.swift",
+      "*.kt",
+      "*.scala",
+      "*.php",
+      "*.dart",
+      "*.sql"
+    ]
+  },
+  "contributes": {
+    "settings": [
+      {
+        "key": "endpoint",
+        "title": "%setting.endpoint.title%",
+        "description": "%setting.endpoint.description%",
+        "type": "choice",
+        "options": ["leetcode-cn", "leetcode"],
+        "optionLabels": [
+          "%setting.endpoint.cn%",
+          "%setting.endpoint.com%"
+        ],
+        "default": "leetcode-cn"
+      },
+      {
+        "key": "uiLanguage",
+        "title": "%setting.uiLanguage.title%",
+        "description": "%setting.uiLanguage.description%",
+        "type": "choice",
+        "options": ["auto", "zh-CN", "en-US"],
+        "optionLabels": [
+          "%setting.uiLanguage.auto%",
+          "%setting.uiLanguage.zhCn%",
+          "%setting.uiLanguage.enUs%"
+        ],
+        "default": "auto"
+      },
+      {
+        "key": "defaultLanguage",
+        "title": "%setting.defaultLanguage.title%",
+        "description": "%setting.defaultLanguage.description%",
+        "type": "choice",
+        "options": [
+          "cpp",
+          "python3",
+          "java",
+          "rust",
+          "golang",
+          "javascript",
+          "typescript",
+          "c",
+          "csharp",
+          "kotlin",
+          "swift",
+          "php",
+          "ruby",
+          "scala",
+          "dart",
+          "mysql"
+        ],
+        "optionLabels": [
+          "C++",
+          "Python3",
+          "Java",
+          "Rust",
+          "Go",
+          "JavaScript",
+          "TypeScript",
+          "C",
+          "C#",
+          "Kotlin",
+          "Swift",
+          "PHP",
+          "Ruby",
+          "Scala",
+          "Dart",
+          "MySQL"
+        ],
+        "default": "cpp"
+      },
+      {
+        "key": "workspaceFolder",
+        "title": "%setting.workspaceFolder.title%",
+        "description": "%setting.workspaceFolder.description%",
+        "type": "folder",
+        "default": "",
+        "placeholder": "%setting.workspaceFolder.placeholder%"
+      },
+      {
+        "key": "fileNameFormat",
+        "title": "%setting.fileNameFormat.title%",
+        "description": "%setting.fileNameFormat.description%",
+        "type": "choice",
+        "options": ["id-title", "id-slug", "id-camel", "slug"],
+        "optionLabels": [
+          "%setting.fileNameFormat.idTitle%",
+          "%setting.fileNameFormat.idSlug%",
+          "%setting.fileNameFormat.idCamel%",
+          "%setting.fileNameFormat.slug%"
+        ],
+        "default": "id-title"
+      },
+      {
+        "key": "fileFolderMode",
+        "title": "%setting.fileFolderMode.title%",
+        "description": "%setting.fileFolderMode.description%",
+        "type": "choice",
+        "options": ["none", "bucket100", "difficulty", "language"],
+        "optionLabels": [
+          "%setting.fileFolderMode.none%",
+          "%setting.fileFolderMode.bucket100%",
+          "%setting.fileFolderMode.difficulty%",
+          "%setting.fileFolderMode.language%"
+        ],
+        "default": "none"
+      },
+      {
+        "key": "showCommentDescription",
+        "title": "%setting.showCommentDescription.title%",
+        "description": "%setting.showCommentDescription.description%",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "lspFriendly",
+        "title": "%setting.lspFriendly.title%",
+        "description": "%setting.lspFriendly.description%",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "loginMethod",
+        "title": "%setting.loginMethod.title%",
+        "description": "%setting.loginMethod.description%",
+        "type": "choice",
+        "options": ["browser", "cookie"],
+        "optionLabels": [
+          "%setting.loginMethod.browser%",
+          "%setting.loginMethod.cookie%"
+        ],
+        "default": "browser"
+      },
+      {
+        "key": "browserAction",
+        "title": "%setting.browserAction.title%",
+        "description": "%setting.browserAction.description%",
+        "type": "choice",
+        "options": ["login-cn", "login-com", "logout"],
+        "optionLabels": [
+          "%setting.browserAction.loginCn%",
+          "%setting.browserAction.loginCom%",
+          "%setting.browserAction.logout%"
+        ],
+        "discover": {
+          "command": {
+            "command": "${plugin:dir}/.winc-bin/winc-leetcode.exe",
+            "args": ["--discover-auth"],
+            "shell": false
+          }
+        },
+        "when": {
+          "settings": {
+            "loginMethod": "browser"
+          }
+        }
+      },
+      {
+        "key": "browserPath",
+        "title": "%setting.browserPath.title%",
+        "description": "%setting.browserPath.description%",
+        "type": "file",
+        "default": "",
+        "placeholder": "%setting.browserPath.placeholder%",
+        "when": {
+          "settings": {
+            "loginMethod": "browser"
+          }
+        }
+      },
+      {
+        "key": "cookie",
+        "title": "%setting.cookie.title%",
+        "description": "%setting.cookie.description%",
+        "type": "secret",
+        "placeholder": "%setting.cookie.placeholder%",
+        "when": {
+          "settings": {
+            "loginMethod": "cookie"
+          }
+        }
+      }
+    ],
+    "commands": [
+      {
+        "id": "browser-login",
+        "title": "%command.browserLogin.title%",
+        "command": "${plugin:dir}/.winc-bin/winc-leetcode.exe",
+        "args": ["--browser-login", "${setting:endpoint}", "${setting:browserPath}"],
+        "shell": false,
+        "in": "background"
+      }
+    ],
+    "pages": [
+      {
+        "id": "explorer",
+        "title": "%page.explorer.title%",
+        "where": "sidebar",
+        "icon": "icons/leetcode.svg"
+      },
+      {
+        "id": "problem",
+        "title": "%page.problem.title%",
+        "where": "panel",
+        "icon": "icons/leetcode.svg"
+      }
+    ],
+    "menus": [
+      {
+        "command": "main:yicenlab.leetcode.test",
+        "where": ["editor", "tab"],
+        "title": "%menu.test.title%",
+        "icon": "winc:test"
+      },
+      {
+        "command": "main:yicenlab.leetcode.submit",
+        "where": ["editor", "tab"],
+        "title": "%menu.submit.title%",
+        "icon": "winc:upload"
+      },
+      {
+        "command": "main:yicenlab.leetcode.preview",
+        "where": ["editor", "tab"],
+        "title": "%menu.preview.title%",
+        "icon": "winc:markdown"
+      },
+      {
+        "command": "main:yicenlab.leetcode.search",
+        "where": ["editor", "project"],
+        "title": "%menu.search.title%",
+        "icon": "winc:search"
+      },
+      {
+        "command": "main:yicenlab.leetcode.daily",
+        "where": ["editor", "project"],
+        "title": "%menu.daily.title%",
+        "icon": "winc:clock"
+      },
+      {
+        "command": "main:yicenlab.leetcode.sign_in",
+        "where": ["editor", "project"],
+        "title": "%menu.signIn.title%",
+        "icon": "winc:key"
+      },
+      {
+        "command": "main:yicenlab.leetcode.switch_endpoint",
+        "where": ["editor", "project"],
+        "title": "%menu.switchEndpoint.title%",
+        "icon": "winc:globe"
+      }
+    ],
+    "keybindings": [
+      {
+        "key": "ctrl+alt+l",
+        "command": "main:yicenlab.leetcode.search"
+      },
+      {
+        "key": "ctrl+alt+t",
+        "command": "main:yicenlab.leetcode.test"
+      },
+      {
+        "key": "ctrl+alt+s",
+        "command": "main:yicenlab.leetcode.submit"
+      },
+      {
+        "key": "ctrl+alt+p",
+        "command": "main:yicenlab.leetcode.preview"
+      },
+      {
+        "key": "ctrl+alt+d",
+        "command": "main:yicenlab.leetcode.daily"
+      }
+    ]
+  }
+}

@@ -1,0 +1,29 @@
+[package]
+name = "winc-leetcode"
+version = "0.1.0"
+edition = "2021"
+description = "LeetCode (leetcode.cn & leetcode.com) code plugin backend for Winc editor"
+license = "MIT"
+repository = "https://github.com/YicenLab/winc-leetcode"
+
+[[bin]]
+name = "winc-leetcode"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+dirs = "5.0"
+futures-util = "0.3"
+html-escape = "0.2"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "gzip", "brotli", "deflate", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "time", "io-std", "io-util", "process", "net"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

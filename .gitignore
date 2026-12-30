@@ -1,0 +1,12 @@
+/target/
+/bin/
+/dist/
+/stage/
+**/.winc-bin/
+*.zip
+/binaries.json
+.winc/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

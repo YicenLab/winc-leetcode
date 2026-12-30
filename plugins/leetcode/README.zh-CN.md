@@ -1,0 +1,76 @@
+# Winc LeetCode 力扣刷题插件 (`yicenlab.leetcode`)
+
+[English](./README.md) | 简体中文
+
+将 VS Code 经典的 `vscode-leetcode` 刷题工作流原生移植到 **Winc** 编辑器（`>= 0.4.0`），基于纯 Rust 编写的跨平台 **Code Plugin**，支持 **Windows / macOS / Linux**，零运行时依赖（无需 Node.js、Python 或 `leetcode-cli`）。
+
+## 核心特性
+
+- **双站与双语界面**：原生支持 **力扣中国站 (`leetcode.cn`)** 与 **国际站 (`leetcode.com`)** 一键切换，并提供「界面语言」（`auto` 按站点自动 / 始终简体中文 / 始终 English）设置，覆盖全部面板、弹窗、报错提示与浏览器登录页。
+- **专注无打扰的三栏刷题界面**：
+  - **左侧「力扣题库」侧边栏** (`sidebar`)：在左侧视图切换栏点击力扣图标打开。包含每日一题、**精选题单**（内置热题 100 / 面试经典 150，支持添加官方免费题单、按链接/Slug 添加或新建自定义题单）、全部题目（按 100 题有序分桶 + 特殊题库）、按难度 / 按标签 / 按刷题进度 / 收藏与最近浏览，支持本地实时过滤与远程搜索。
+  - **中间代码编辑器**：纯净代码编辑，自动识别 `@lc` 文件头，右键菜单与快捷键支持查看题面、运行测试与提交判题。
+  - **右侧「力扣题面」面板** (`panel`)：点击底栏右侧的力扣图标即可随时开关（预计 Winc `0.4.1+` 支持点击左侧题目或右键菜单时自动展开右栏；此前版本请先手动点击底栏图标展开）。原生渲染题面 Markdown 与配图，支持语言切换、**社区题解**（关键词搜索、排序/语言筛选、安全分页「加载更多」、正文阅读、一键复制链接）、自定义测试用例、判题结果详情表格与提示。
+- **100% 兼容 `vscode-leetcode` 文件格式**：
+  - 完整保留 `@lc app=... id=... lang=...` 与 `@lc code=start` / `@lc code=end` 标记；仅提交标记块内代码，块外可自由写本地辅助声明或调试代码。
+  - 默认采用与 `vscode-leetcode` 一致的命名规则（中国站 `1.两数之和.cpp`，国际站 `1.two-sum.cpp`），支持在设置中切换 `id-slug`、`id-camel`、`slug`。
+  - 支持「子目录分组规则」（`fileFolderMode`）：平铺根目录、按每 100 题分目录（`0001-0100/`、`special/`）、按难度分目录（`easy/`、`medium/`、`hard/`）或按语言分目录（`cpp/`、`python3/` 等）。
+  - 点击「开始答题」时自动跨命名规则与子目录递归查找已有题解，不挪动历史文件、绝不重复创建。
+- **多语言 LSP 自动适配（绝不覆盖用户已有配置）**：
+  - 将插件生成的可重建辅助文件统一收拢到 `.winc-leetcode/lsp/<lang>/`（并预留 `.winc-leetcode/data/` 供后续用户数据复用），刷题根目录保持整洁：
+    - **C / C++**：纯相对路径 `.clangd`（`CompilationDatabase: .winc-leetcode/lsp/cpp`、`Index: Background: Skip`）、`prelude.hpp`（带 `IWYU pragma` 导出标记）、`<bits/stdc++.h>` 兼容垫片，以及自动提取本题 `class Node` 与 `isBadVersion`/`guess` 等交互 API 声明。
+    - **Python**：自动生成 `pyrightconfig.json`（兼容 `basedpyright` / `pyright`）、`ruff.toml` 与 `.winc-leetcode/lsp/python/_leetcode_prelude.py`。
+    - **TypeScript / JavaScript**：自动生成 `tsconfig.json`、`.winc-leetcode/lsp/ts/leetcode.d.ts`，并在 `@lc code=start` 上方注入 `export {};` 隔离文件作用域。
+    - **Rust**：自动维护 `rust-project.json`（自动探测 `sysroot`、每题独立 crate、支持子目录，目录已有 `Cargo.toml` 时自动跳过），补齐 `Solution` 与 `ListNode::new` / `TreeNode::new`。
+    - **Go / Dart / Java / C# / Kotlin / Swift / PHP / Scala / Ruby**：按语言生成对应配置或在 `@lc code=start` 上方注入非提交标准导入与节点类。
+
+## 刷题目录结构
+
+```text
+<你的刷题目录>/
+├── .winc-leetcode/
+│   ├── lsp/              # 纯机器生成的 LSP 辅助文件，按语言隔离（cpp/、python/、ts/），可随时删除重建
+│   └── data/             # 预留的结构化用户数据目录，适合随刷题仓库 Git 同步
+├── .clangd               # 纯相对路径配置（全库根目录唯一，天然覆盖所有子目录）
+└── 0001-0100/            # 可选子目录分组（平铺 / 按每 100 题 / 按难度 / 按语言）
+    └── 1.两数之和.cpp    # 你的题解文件
+```
+
+## 登录方式
+
+浏览题库、查看题面/题解与生成模板代码**无需登录**；运行测试和提交判题前需登录对应站点：
+
+- **方式一：浏览器一键登录（推荐）**
+  - 点击左侧题库顶部「登录」（或菜单「力扣：登录账号」），选择 **浏览器一键登录**。
+  - 插件自动拉起系统默认 Chromium 内核浏览器（也可在设置中指定浏览器路径）打开力扣官方登录页，登录成功后通过本地 CDP 自动捕获 `LEETCODE_SESSION` 与 `csrftoken`、保存到本地并关闭窗口。
+- **方式二：手动粘贴 Cookie**
+  - 在登录菜单中选择「手动粘贴 Cookie」，或在插件设置中将登录方式切换为手动粘贴 Cookie。
+
+## 默认快捷键
+
+| 快捷键 | 功能 |
+| :--- | :--- |
+| `Ctrl+Alt+L` | 快速搜索题目并打开 |
+| `Ctrl+Alt+D` | 打开今日每日一题 |
+| `Ctrl+Alt+P` | 预览当前打开代码文件对应的力扣题面 |
+| `Ctrl+Alt+T` | 运行测试样例（支持自定义测试用例） |
+| `Ctrl+Alt+S` | 提交当前代码到力扣云端判题 |
+
+## 数据与隐私说明
+
+- **读取的数据**：
+  - 当前编辑器内容及你设置的刷题目录中的题解文件（用于识别 `@lc` 头部与防重复建文件）。
+  - 仅在你主动触发「浏览器一键登录」时，读取系统默认浏览器配置（Windows 注册表、macOS LaunchServices、Linux `xdg-settings`/`xdg-mime`）以及独立登录窗口的 `LEETCODE_SESSION` 与 `csrftoken` Cookie。
+- **本地保存的数据**：
+  - 在系统应用配置目录（Windows 为 `%APPDATA%\winc-leetcode`、macOS 为 `~/Library/Application Support/winc-leetcode`、Linux 为 `~/.config/winc-leetcode`）保存：`sessions.json`（登录会话 Cookie）、`catalog-cn.json` / `catalog-com.json`（题库缓存）、`preferences.json`（收藏、最近浏览、题单与自定义测试用例）。
+  - 在你配置的刷题目录中保存：生成的题解代码文件、`.winc-leetcode/{lsp/, data/}` 及各语言 LSP 配置文件（仅在开启「自动适配语言服务器」时生成，且绝不覆盖用户手动修改的配置）。
+- **发送到外部服务的数据**：
+  - 仅向你选定的力扣官网（`https://leetcode.cn` 或 `https://leetcode.com`）发送请求，用于拉取题库、题面、题面配图、社区题解以及运行测试与提交代码。
+  - **不包含任何第三方统计、遥测或中转服务器。**
+
+## 权限与依赖说明
+
+- **权限**：
+  - `process`：启动插件自带的原生二进制程序（`winc-leetcode` / `winc-leetcode.exe`）。
+  - `file (scope: all)`：用户常将刷题目录设在当前打开的工作区之外（例如 `~/.leetcode`），需要跨目录读写题解与配置。
+- **运行依赖**：核心功能零外部依赖；浏览器一键登录需本机具备 Chromium 内核浏览器（Chrome / Edge / Brave / Chromium 等），若无也可直接使用手动粘贴 Cookie 登录。
