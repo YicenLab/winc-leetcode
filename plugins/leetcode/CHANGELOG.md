@@ -1,10 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.1.3 - 2026-12-31
 
-- Import shared LeetCode problem-list URLs from the existing Add by Slug / URL menu.
-- Added read-only automatic sync of saved and created problem lists for signed-in LeetCode CN accounts.
-- **Unified Problem Lists**: Group official plans, account lists and local lists under one entry, hide identical shared links while synced, and keep saved links and custom lists intact.
+- **Shared Problem-List URL Import (CN & Global)**: Import `leetcode.cn` / `leetcode.com` (including `www.`) `/problem-list/<slug>/` links via **Manage Lists → Add by Slug / URL**, preserving original question order and persisting across restarts, with strict same-site validation and bounded pagination (`MAX_PAGES = 200`, up to 10,000 questions).
+- **Read-Only Account Problem Lists (CN)**: Automatically sync created and collected problem lists for signed-in LeetCode CN accounts (read-only), displaying a clear bilingual partial-sync notice if LeetCode returns a server-capped catalog.
+- **Unified Problem Lists & Large-List Ranges**: Group official recommendations, CN account lists, and local shared/custom lists under one **Problem Lists** section, deduplicate identical shared links while keeping local copies intact, separate **Delete Local List** from **Remove Official Plan**, keep empty/signed-out sections collapsed, and chunk lists over 100 questions into collapsible positional 100-item ranges (`1 - 100`, `101 - 200`, ...).
 
 ## 0.1.2 - 2026-12-31
 
