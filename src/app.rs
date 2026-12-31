@@ -18,7 +18,7 @@ use crate::html2md::{
 };
 use crate::leetcode::{is_safe_remote_image_url, now_epoch_secs, LeetCodeApi};
 use crate::models::{
-    default_study_plans, AccountFavorite, AccountFavoritesState, CachedCatalog, DailyChallenge, Difficulty, DifficultyCounts, Endpoint,
+    default_study_plans, AccountFavoriteCatalog, AccountFavoritesState, CachedCatalog, DailyChallenge, Difficulty, DifficultyCounts, Endpoint,
     JudgeResult, LcFileMeta, PluginSettings, ProblemDetail, ProblemStatus, ProblemSummary,
     SavedPlanEntry, SolutionArticle, SolutionSummary, StoredSessions, StudyPlanDetail,
     StudyPlanSummary, TagCategoryGroup, TrackedDocument, UserPreferencesCache, UserProgressCounts,
@@ -95,7 +95,7 @@ enum InternalEvent {
     },
     AccountFavoritesLoaded {
         generation: u64,
-        result: Result<Vec<AccountFavorite>, String>,
+        result: Result<AccountFavoriteCatalog, String>,
     },
     AccountFavoriteDetailLoaded {
         generation: u64,
@@ -1613,7 +1613,7 @@ impl App {
 
     fn reset_account_favorites(&mut self) {
         self.account_favorites.reset();
-        self.expanded_nodes.retain(|id| !id.starts_with("account_plan:"));
+        self.expanded_nodes.retain(|id| !id.starts_with("account_plan:") && !id.starts_with("list_range:account_plan:"));
     }
 
     fn ensure_account_favorites_loaded(&mut self) {
@@ -3820,7 +3820,9 @@ impl App {
                 }
                 self.account_favorites.loading = false;
                 match result {
-                    Ok(lists) => {
+                    Ok(catalog) => {
+                        let lists = catalog.lists;
+                        self.account_favorites.partial = catalog.partial;
                         let expanded_shared: Vec<_> = lists.iter()
                             .filter(|list| self.expanded_nodes.contains(&format!("plan:shared:{}", list.slug)))
                             .map(|list| list.slug.clone()).collect();
@@ -4056,7 +4058,7 @@ impl App {
                 }
                 self.prefs = prefs;
                 self.expanded_nodes.remove(&format!("plan:{slug}"));
-                self.expanded_nodes.retain(|id| !id.starts_with(&format!("plan_sg:{slug}:")));
+                self.expanded_nodes.retain(|id| !id.starts_with(&format!("plan_sg:{slug}:")) && !id.starts_with(&format!("list_range:plan:{slug}:")));
                 self.custom_plan_items.remove(&slug);
                 self.plan_details.remove(&slug);
                 self.pending_plan_imports.remove(&slug);
@@ -5096,8 +5098,13 @@ fn shared_list_slug(raw: &str, endpoint: Endpoint) -> std::result::Result<Option
         Endpoint::Cn => "leetcode.cn",
         Endpoint::Com => "leetcode.com",
     };
+    let www_host = format!("www.{expected_host}");
+    // Check the original authority too: URL parsing normalizes the default
+    // HTTPS port away, but shared-list links must not include explicit ports.
+    let authority = raw.split_once("://").ok_or(())?.1.split(['/', '?', '#']).next().ok_or(())?;
     if url.scheme() != "https"
-        || url.host_str() != Some(expected_host)
+        || !matches!(url.host_str(), Some(host) if host == expected_host || host == www_host)
+        || !(authority.eq_ignore_ascii_case(expected_host) || authority.eq_ignore_ascii_case(&www_host))
         || !url.username().is_empty()
         || url.password().is_some()
         || url.port().is_some()
@@ -5212,11 +5219,17 @@ fn line_col_to_byte(text: &str, target_line: usize, target_col: usize) -> usize 
 
 #[cfg(test)]
 mod tests {
+    use crate::models::AccountFavorite;
     use super::*;
     #[test]
     fn shared_list_link_is_parsed_without_changing_case_or_site() {
         assert_eq!(shared_list_slug("https://leetcode.cn/problem-list/AbC123/?foo=bar", Endpoint::Cn).unwrap(), Some("AbC123".to_owned()));
         assert_eq!(shared_list_slug("https://leetcode.com/problem-list/my-list/", Endpoint::Com).unwrap(), Some("my-list".to_owned()));
+        assert_eq!(shared_list_slug("https://www.leetcode.cn/problem-list/AbC123/", Endpoint::Cn).unwrap(), Some("AbC123".to_owned()));
+        assert_eq!(shared_list_slug("https://www.leetcode.com/problem-list/my-list/", Endpoint::Com).unwrap(), Some("my-list".to_owned()));
+        for raw in ["http://www.leetcode.cn/problem-list/abc/", "https://www.leetcode.com/problem-list/abc/", "https://www.leetcode.cn:443/problem-list/abc/", "https://www.leetcode.cn:444/problem-list/abc/", "https://user@www.leetcode.cn/problem-list/abc/", "https://www.leetcode.cn.example.com/problem-list/abc/"] {
+            assert!(shared_list_slug(raw, Endpoint::Cn).is_err());
+        }
         assert_eq!(shared_list_slug("leetcode-75", Endpoint::Cn).unwrap(), None);
         assert_eq!(shared_list_slug("https://leetcode.cn/studyplan/top-100-liked/", Endpoint::Cn).unwrap(), None);
         assert!(shared_list_slug("https://leetcode.com/problem-list/AbC123/", Endpoint::Cn).is_err());
@@ -5388,12 +5401,14 @@ mod tests {
             question_num: 12, collected: true,
         };
         app.handle_internal_event(InternalEvent::AccountFavoritesLoaded {
-            generation, result: Ok(vec![favorite.clone()]),
+            generation, result: Ok(AccountFavoriteCatalog { lists: vec![favorite.clone()], partial: true }),
         });
         assert!(!app.account_favorites.loading);
+        assert!(app.account_favorites.partial);
         let mut renders = Vec::new();
         while let Ok(message) = rx.try_recv() { renders.push(message); }
         assert!(renders.iter().any(|m| m.contains("account_plan:list123") && m.contains("Fixture favorite")));
+        assert!(renders.iter().any(|m| m.contains("Partial") || m.contains("部分同步")));
         assert!(!app.prefs.plans_for(Endpoint::Cn).iter().any(|p| p.slug == "list123"));
 
         // Refresh/sign-out/site switch invalidate earlier responses even for the same endpoint.
@@ -5402,7 +5417,7 @@ mod tests {
         assert!(!app.expanded_nodes.contains("account_plan:list123"));
         assert!(app.account_favorites.lists.is_none());
         app.handle_internal_event(InternalEvent::AccountFavoritesLoaded {
-            generation, result: Ok(vec![favorite]),
+            generation, result: Ok(AccountFavoriteCatalog { lists: vec![favorite], partial: false }),
         });
         assert!(app.account_favorites.lists.is_none());
     }
@@ -5472,6 +5487,11 @@ mod tests {
         let local = find(&msg, "group:local_plans").unwrap();
         assert!(find(local, "plan:shared:matching").is_some());
         assert!(find(&msg, "account_plan:matching").is_none());
+        assert_eq!(find(&msg, "group:account_favorites").unwrap()["expanded"], false);
+        app.prefs = UserPreferencesCache::default();
+        app.render_explorer();
+        let msg: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(find(&msg, "group:local_plans").unwrap()["expanded"], false);
     }
 
     #[tokio::test]

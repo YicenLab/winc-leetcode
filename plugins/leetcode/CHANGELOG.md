@@ -3,9 +3,7 @@
 ## Unreleased
 
 - Import shared LeetCode problem-list URLs from the existing Add by Slug / URL menu.
-
 - Added read-only automatic sync of saved and created problem lists for signed-in LeetCode CN accounts.
-
 - **Unified Problem Lists**: Group official plans, account lists and local lists under one entry, hide identical shared links while synced, and keep saved links and custom lists intact.
 
 ## 0.1.2 - 2026-12-31

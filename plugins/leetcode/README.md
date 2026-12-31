@@ -27,7 +27,7 @@ An **unofficial**, cross-platform native Rust **Code Plugin** bringing the class
 
 **Import a shared list:** In Manage Lists → Add by Slug / URL, paste a `https://leetcode.cn/problem-list/<slug>/` or `https://leetcode.com/problem-list/<slug>/` link for the active site. This is read-only; sign in first when required. The title and questions are loaded in list order, and the link persists across restarts. Empty, inaccessible or incomplete lists are not added.
 
-**My Problem Lists (CN):** Collected and created lists appear automatically after sign-in. Expand a list to load questions or refresh the list catalog. Synchronization is read-only. A matching locally imported link is hidden while the account list is available, but remains saved for use after sign-out. Manage Lists separates Delete Local List from Remove Official Plan; neither deletes solution files or changes account favorites.
+**My Problem Lists (CN):** Collected and created lists appear automatically after sign-in. Expand a list to load questions or refresh the list catalog. Large lists are grouped into ordered ranges of 100 questions. If LeetCode returns a server-capped account catalog, the plugin labels it as partial; missing lists can be viewed on the website or imported by shared link. Synchronization is read-only; create, edit or delete account lists on LeetCode’s official website. A matching locally imported link is hidden while the account list is available, but remains saved for use after sign-out. Manage Lists separates Delete Local List from Remove Official Plan; neither deletes solution files or changes account favorites.
 
 ## Workspace Layout
 

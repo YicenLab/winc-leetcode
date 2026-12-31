@@ -1119,6 +1119,30 @@ fn build_browse_tree_items(
     roots
 }
 
+/// Chunk by position, not problem ID: shared and custom lists have meaningful order.
+/// Build leaves only for expanded ranges, keeping large trees small.
+fn build_list_question_ranges(
+    questions: &[&ProblemSummary],
+    list_id: &str,
+    leaf_prefix: &str,
+    expanded_nodes: &HashSet<String>,
+    cn: bool,
+) -> Vec<Value> {
+    const RANGE_SIZE: usize = 100;
+    if questions.len() <= RANGE_SIZE {
+        return questions.iter().map(|p| problem_leaf_item(leaf_prefix, p, cn)).collect();
+    }
+    questions.chunks(RANGE_SIZE).enumerate().map(|(index, chunk)| {
+        let start = index * RANGE_SIZE + 1;
+        let label = format!("{} - {}", start, start + chunk.len() - 1);
+        let id = format!("list_range:{list_id}:{index}");
+        let expanded = expanded_nodes.contains(&id);
+        let children = expanded.then(|| chunk.iter().map(|p| problem_leaf_item(leaf_prefix, p, cn)).collect());
+        tree_item(&id, &label, None, Some("winc:folder"), None, Some(chunk.len()), None,
+            Some(expanded), Some(true), children)
+    }).collect()
+}
+
 fn build_account_favorites_section(ctx: &ExplorerRenderCtx<'_>, cn: bool) -> Value {
     let state = ctx.account_favorites;
     let mut children = Vec::new();
@@ -1144,14 +1168,19 @@ fn build_account_favorites_section(ctx: &ExplorerRenderCtx<'_>, cn: bool) -> Val
                 format!("{label} · {solved}/{}", loaded.question_num)
             } else { label.to_owned() };
             let questions = if expanded {
-                loaded.map(|d| d.sub_groups.iter().flat_map(|g| &g.questions)
-                    .map(|p| problem_leaf_item(&format!("account_{}", entry.slug), p, cn)).collect())
+                loaded.map(|d| {
+                    let items: Vec<_> = d.sub_groups.iter().flat_map(|g| &g.questions).collect();
+                    build_list_question_ranges(&items, &id, &format!("account_{}", entry.slug), ctx.expanded_nodes, cn)
+                })
             } else { None };
             children.push(tree_item(&id, &entry.name, Some(&detail), Some("winc:list"), None,
                 Some(loaded.map(|d| d.question_num).unwrap_or(entry.question_num)), None,
                 Some(expanded), Some(entry.question_num > 0), questions));
         }
-        if cn { format!("{} 个题单", lists.len()) } else { format!("{} lists", lists.len()) }
+        if state.partial {
+            if cn { format!("部分同步：{} 个题单，其余请查看官网", lists.len()) }
+            else { format!("Partial sync: {} lists; see website for the rest", lists.len()) }
+        } else if cn { format!("{} 个题单", lists.len()) } else { format!("{} lists", lists.len()) }
     } else {
         if cn { "等待同步".to_owned() } else { "Waiting to sync".to_owned() }
     };
@@ -1161,7 +1190,7 @@ fn build_account_favorites_section(ctx: &ExplorerRenderCtx<'_>, cn: bool) -> Val
     }
     tree_item("group:account_favorites", if cn { "我的题单" } else { "My Problem Lists" },
         Some(&status), Some("winc:list"), None, None, None,
-        Some(ctx.expanded_nodes.contains("group:account_favorites")), None, Some(children))
+        Some(ctx.session.is_some() && ctx.expanded_nodes.contains("group:account_favorites")), None, Some(children))
 }
 
 fn build_study_plans_section(ctx: &ExplorerRenderCtx<'_>, cn: bool) -> Value {
@@ -1206,10 +1235,8 @@ fn build_study_plans_section(ctx: &ExplorerRenderCtx<'_>, cn: bool) -> Value {
 
             if is_expanded {
                 if let Some(items_list) = resolved {
-                    let children: Vec<Value> = items_list
-                        .iter()
-                        .map(|p| problem_leaf_item(&format!("pl{p_idx}"), p, cn))
-                        .collect();
+                    let questions: Vec<_> = items_list.iter().collect();
+                    let children = build_list_question_ranges(&questions, &plan_id, &format!("pl{p_idx}"), ctx.expanded_nodes, cn);
                     plan_nodes.push(tree_item(
                         &plan_id,
                         &entry.name,
@@ -1268,7 +1295,10 @@ fn build_study_plans_section(ctx: &ExplorerRenderCtx<'_>, cn: bool) -> Value {
             };
 
             if is_expanded {
-                let children: Vec<Value> = if det.sub_groups.len() <= 1 {
+                let children: Vec<Value> = if shared_slug.is_some() {
+                    let questions: Vec<_> = det.sub_groups.iter().flat_map(|g| &g.questions).collect();
+                    build_list_question_ranges(&questions, &plan_id, &format!("pl{p_idx}"), ctx.expanded_nodes, cn)
+                } else if det.sub_groups.len() <= 1 {
                     det.sub_groups
                         .iter()
                         .flat_map(|g| g.questions.iter())
@@ -1383,7 +1413,7 @@ fn build_study_plans_section(ctx: &ExplorerRenderCtx<'_>, cn: bool) -> Value {
     let group = |id: &str, label: &str, nodes: Vec<Value>| {
         let count = nodes.len();
         tree_item(id, label, None, Some("winc:list"), None, Some(count), None,
-            Some(ctx.expanded_nodes.contains(id)), None, Some(nodes))
+            Some(count > 0 && ctx.expanded_nodes.contains(id)), None, Some(nodes))
     };
     let mut sections = vec![group("group:official_plans",
         if cn { "官方推荐" } else { "Official Plans" }, official_nodes)];
@@ -3133,6 +3163,32 @@ fn build_hints_tab(detail: &ProblemDetail, cn: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_list_ranges_keep_original_order_and_only_render_expanded_leaves() {
+        let problems: Vec<_> = (1..=205).rev().map(|n| ProblemSummary {
+            frontend_id: n.to_string(), title: n.to_string(), title_cn: None,
+            title_slug: format!("question-{n}"), difficulty: Difficulty::Easy,
+            ac_rate: 0.0, paid_only: false, status: ProblemStatus::Todo, topic_tags: Vec::new(),
+        }).collect();
+        let refs: Vec<_> = problems.iter().collect();
+        let mut expanded = HashSet::new();
+        let list_id = "account_plan:ordered";
+        let ranges = build_list_question_ranges(&refs, list_id, "ordered", &expanded, false);
+        assert_eq!(ranges.iter().map(|r| r["text"].as_str().unwrap()).collect::<Vec<_>>(), ["1 - 100", "101 - 200", "201 - 205"]);
+        assert!(ranges.iter().all(|r| r.get("items").is_none() && r["expandable"] == true));
+        expanded.insert("list_range:account_plan:ordered:1".to_owned());
+        let ranges = build_list_question_ranges(&refs, list_id, "ordered", &expanded, false);
+        assert!(ranges[0].get("items").is_none());
+        assert!(ranges[2].get("items").is_none());
+        let leaves = ranges[1]["items"].as_array().unwrap();
+        assert_eq!(leaves.len(), 100);
+        assert_eq!(leaves[0]["id"], "prob:ordered:question-105");
+        assert_eq!(leaves[99]["id"], "prob:ordered:question-6");
+        let small = build_list_question_ranges(&refs[..100], list_id, "ordered", &expanded, false);
+        assert_eq!(small.len(), 100);
+        assert_eq!(small[0]["id"], "prob:ordered:question-205");
+    }
 
     #[test]
     fn sorts_frontend_ids_naturally() {

@@ -552,10 +552,17 @@ pub struct AccountFavorite {
     pub collected: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct AccountFavoriteCatalog {
+    pub lists: Vec<AccountFavorite>,
+    pub partial: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct AccountFavoritesState {
     pub generation: u64,
     pub lists: Option<Vec<AccountFavorite>>,
+    pub partial: bool,
     pub loading: bool,
     pub error: Option<String>,
     pub details: HashMap<String, StudyPlanDetail>,
@@ -797,6 +804,25 @@ impl UserPreferencesCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_preferences_without_shared_lists_are_compatible() {
+        let raw = r#"{
+            "endpoint_override":"leetcode-cn", "recent_slugs":["two-sum"],
+            "favorites":["two-sum"], "custom_testcases":{"two-sum":"[2,7]"},
+            "saved_plans_cn":[{"slug":"top-100-liked","name":"Hot 100"},
+                {"slug":"custom:practice","name":"Practice","is_custom":true,"problem_ids":["1","2"]}]
+        }"#;
+        let prefs: UserPreferencesCache = serde_json::from_str(raw).unwrap();
+        let plans = prefs.plans_for(Endpoint::Cn);
+        assert_eq!(plans.len(), 2);
+        assert!(!plans[0].is_local());
+        assert!(plans[1].is_local());
+        assert_eq!(plans[1].problem_ids, ["1", "2"]);
+        assert_eq!(prefs.recent_slugs, ["two-sum"]);
+        assert!(!prefs.plans_for(Endpoint::Com).is_empty());
+        assert!(!prefs.default_dir_confirmed);
+    }
 
     #[test]
     fn builds_solution_urls_for_cn_and_com() {
