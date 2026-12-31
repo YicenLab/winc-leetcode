@@ -18,7 +18,7 @@ use crate::html2md::{
 };
 use crate::leetcode::{is_safe_remote_image_url, now_epoch_secs, LeetCodeApi};
 use crate::models::{
-    default_study_plans, CachedCatalog, DailyChallenge, Difficulty, DifficultyCounts, Endpoint,
+    default_study_plans, AccountFavorite, AccountFavoritesState, CachedCatalog, DailyChallenge, Difficulty, DifficultyCounts, Endpoint,
     JudgeResult, LcFileMeta, PluginSettings, ProblemDetail, ProblemStatus, ProblemSummary,
     SavedPlanEntry, SolutionArticle, SolutionSummary, StoredSessions, StudyPlanDetail,
     StudyPlanSummary, TagCategoryGroup, TrackedDocument, UserPreferencesCache, UserProgressCounts,
@@ -93,6 +93,15 @@ enum InternalEvent {
         page: usize,
         result: Result<(usize, Vec<ProblemSummary>), String>,
     },
+    AccountFavoritesLoaded {
+        generation: u64,
+        result: Result<Vec<AccountFavorite>, String>,
+    },
+    AccountFavoriteDetailLoaded {
+        generation: u64,
+        slug: String,
+        result: Result<StudyPlanDetail, String>,
+    },
     StudyPlanDetailLoaded {
         endpoint: Endpoint,
         gen: u64,
@@ -127,6 +136,7 @@ enum InternalEvent {
     PlanRemoveChosen {
         endpoint: Endpoint,
         slug: String,
+        local: bool,
     },
     PlanSlugSubmitted {
         endpoint: Endpoint,
@@ -318,9 +328,11 @@ pub struct App {
     tag_totals: HashMap<String, usize>,
     loading_tag_bucket: Option<(String, usize)>,
     official_plans_catalog: Option<Vec<StudyPlanSummary>>,
+    account_favorites: AccountFavoritesState,
     plan_details: HashMap<String, StudyPlanDetail>,
     custom_plan_items: HashMap<String, Vec<ProblemSummary>>,
     loading_plan: Option<String>,
+    pending_plan_imports: HashSet<String>,
     syncing_all: bool,
     sync_progress: Option<(usize, usize)>,
     catalog_error: Option<String>,
@@ -436,9 +448,11 @@ impl App {
             tag_totals: HashMap::new(),
             loading_tag_bucket: None,
             official_plans_catalog: None,
+            account_favorites: AccountFavoritesState::default(),
             plan_details: HashMap::new(),
             custom_plan_items: HashMap::new(),
             loading_plan: None,
+            pending_plan_imports: HashSet::new(),
             syncing_all: false,
             sync_progress: None,
             catalog_error: None,
@@ -721,6 +735,7 @@ impl App {
     }
 
     fn ensure_explorer_loaded(&mut self) {
+        self.ensure_account_favorites_loaded();
         if self.problems.is_empty() && !self.loading_catalog {
             self.spawn_fetch_catalog_batch(0, false, Some(0));
         }
@@ -766,9 +781,11 @@ impl App {
         self.tag_totals.clear();
         self.loading_tag_bucket = None;
         self.official_plans_catalog = None;
+        self.reset_account_favorites();
         self.plan_details.clear();
         self.custom_plan_items.clear();
         self.loading_plan = None;
+        self.pending_plan_imports.clear();
         self.syncing_all = false;
         self.sync_progress = None;
         self.remote_search_results = None;
@@ -912,6 +929,11 @@ impl App {
                     self.prompt_random_pick();
                 } else if item_id == "action:manage_plans" {
                     self.prompt_manage_plans();
+                } else if item_id == "action:refresh_account_favorites" {
+                    self.reset_account_favorites();
+                    self.ensure_account_favorites_loaded();
+                } else if let Some(slug) = item_id.strip_prefix("account_plan:") {
+                    self.ensure_account_favorite_detail(slug);
                 } else if let Some(plan_slug) = item_id.strip_prefix("plan:") {
                     self.ensure_plan_loaded(plan_slug);
                 } else if item_id == "group:tags" {
@@ -975,6 +997,8 @@ impl App {
                 self.plan_details.clear();
                 self.custom_plan_items.clear();
                 self.reload_expanded_shared_lists();
+                self.reset_account_favorites();
+                self.ensure_account_favorites_loaded();
                 self.spawn_fetch_daily(false);
                 self.spawn_fetch_difficulty_counts();
                 self.spawn_fetch_user_progress();
@@ -1227,6 +1251,8 @@ impl App {
                         }
                     } else if let Some((st, page)) = extract_status_bucket(item_id) {
                         self.ensure_status_bucket_loaded(st, page);
+                    } else if let Some(slug) = item_id.strip_prefix("account_plan:") {
+                        self.ensure_account_favorite_detail(slug);
                     } else if let Some(plan_slug) = item_id.strip_prefix("plan:") {
                         self.ensure_plan_loaded(plan_slug);
                     } else if item_id == "group:tags" {
@@ -1585,6 +1611,73 @@ impl App {
         });
     }
 
+    fn reset_account_favorites(&mut self) {
+        self.account_favorites.reset();
+        self.expanded_nodes.retain(|id| !id.starts_with("account_plan:"));
+    }
+
+    fn ensure_account_favorites_loaded(&mut self) {
+        if self.endpoint() != Endpoint::Cn || self.account_favorites.loading
+            || self.account_favorites.lists.is_some() || self.account_favorites.error.is_some() {
+            return;
+        }
+        let Some(session) = self.current_session().cloned() else { return; };
+        self.account_favorites.loading = true;
+        let generation = self.account_favorites.generation;
+        let api = self.api.clone();
+        let tx = self.ev_tx.clone();
+        tokio::spawn(async move {
+            let result = api.fetch_account_favorites(&session).await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(InternalEvent::AccountFavoritesLoaded { generation, result });
+        });
+        self.render_explorer();
+    }
+
+    fn reveal_account_list(&mut self, slug: &str) -> bool {
+        if self.endpoint() != Endpoint::Cn || self.current_session().is_none()
+            || !self.account_favorites.contains(slug)
+        {
+            return false;
+        }
+        self.expanded_nodes.insert("group:plans".to_owned());
+        self.expanded_nodes.insert("group:account_favorites".to_owned());
+        self.expanded_nodes.insert(format!("account_plan:{slug}"));
+        self.ensure_account_favorite_detail(slug);
+        true
+    }
+
+    fn expand_saved_list_group(&mut self, slug: &str) {
+        self.expanded_nodes.insert("group:plans".to_owned());
+        let group = if slug.starts_with("shared:") || slug.starts_with("custom:") {
+            "group:local_plans"
+        } else {
+            "group:official_plans"
+        };
+        self.expanded_nodes.insert(group.to_owned());
+    }
+
+    fn ensure_account_favorite_detail(&mut self, slug: &str) {
+        if self.endpoint() != Endpoint::Cn || self.account_favorites.details.contains_key(slug)
+            || self.account_favorites.loading_details.contains(slug) {
+            return;
+        }
+        let Some(session) = self.current_session().cloned() else { return; };
+        let Some(list) = self.account_favorites.lists.as_ref().and_then(|lists| lists.iter().find(|p| p.slug == slug)).cloned() else { return; };
+        if list.question_num == 0 { return; }
+        let generation = self.account_favorites.generation;
+        self.account_favorites.loading_details.insert(slug.to_owned());
+        self.render_explorer();
+        let api = self.api.clone();
+        let tx = self.ev_tx.clone();
+        let zh = self.is_zh();
+        tokio::spawn(async move {
+            let result = api.fetch_shared_list_detail(Endpoint::Cn, Some(&session), &list.slug, zh).await
+                .map(|mut detail| { detail.name = list.name; detail })
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(InternalEvent::AccountFavoriteDetailLoaded { generation, slug: list.slug, result });
+        });
+    }
+
     fn spawn_fetch_official_plans_catalog(&self, open_picker: bool) {
         let api = self.api.clone();
         let ep = self.endpoint();
@@ -1649,11 +1742,9 @@ impl App {
         let slug_owned = slug.to_string();
         tokio::spawn(async move {
             let res = if let Some(shared_slug) = slug_owned.strip_prefix("shared:") {
-                api.fetch_shared_list_detail(ep, sess.as_ref(), shared_slug, zh)
-                    .await
+                api.fetch_shared_list_detail(ep, sess.as_ref(), shared_slug, zh).await
             } else {
-                api.fetch_study_plan_detail(ep, sess.as_ref(), &slug_owned, zh)
-                    .await
+                api.fetch_study_plan_detail(ep, sess.as_ref(), &slug_owned, zh).await
             }
             .map_err(|e| format!("{e:#}"));
             let _ = tx.send(InternalEvent::StudyPlanDetailLoaded {
@@ -1726,6 +1817,7 @@ impl App {
     fn sign_out_current_endpoint(&mut self) {
         let ep = self.endpoint();
         let zh = self.is_zh();
+        self.reset_account_favorites();
         self.sessions.clear(ep);
         let _ = save_sessions(&self.sessions);
         clear_browser_profile(ep);
@@ -1802,7 +1894,9 @@ impl App {
     fn prompt_manage_plans(&self) {
         let ep = self.endpoint();
         let cn = self.is_zh();
-        let saved_cnt = self.prefs.plans_for(ep).len();
+        let saved = self.prefs.plans_for(ep);
+        let local_count = saved.iter().filter(|entry| entry.is_local()).count();
+        let official_count = saved.len() - local_count;
         let title = if cn { "管理题单" } else { "Manage Lists" };
         let placeholder = if cn { "选择操作" } else { "Choose an action" };
         let items = if cn {
@@ -1820,12 +1914,16 @@ impl App {
                     Some("格式：名称: 1, 3, 15".to_string()),
                 ),
                 (
-                    format!("🗑️ 删除题单 ({saved_cnt})"),
-                    Some("移除已保存的题单".to_string()),
+                    format!("🗑️ 删除本地题单 ({local_count})"),
+                    Some("只删除 Winc 本地记录，不删除代码或力扣账号题单".to_string()),
                 ),
                 (
-                    "🔄 恢复默认题单".to_string(),
-                    Some("热题 100 + 面试经典 150".to_string()),
+                    format!("➖ 移除官方题单 ({official_count})"),
+                    Some("从侧边栏隐藏官方题单".to_string()),
+                ),
+                (
+                    "🔄 恢复默认官方题单".to_string(),
+                    Some("热题 100 + 面试经典 150；保留本地题单".to_string()),
                 ),
             ]
         } else {
@@ -1843,12 +1941,16 @@ impl App {
                     Some("Format: Name: 1, 3, 15".to_string()),
                 ),
                 (
-                    format!("🗑️ Remove Plan ({saved_cnt})"),
-                    Some("Remove a saved list".to_string()),
+                    format!("🗑️ Delete Local List ({local_count})"),
+                    Some("Remove only the Winc list, not source files or LeetCode account lists".to_string()),
                 ),
                 (
-                    "🔄 Restore Defaults".to_string(),
-                    Some("Top 100 + Interview 150".to_string()),
+                    format!("➖ Remove Official Plan ({official_count})"),
+                    Some("Remove an official plan from the sidebar".to_string()),
+                ),
+                (
+                    "🔄 Restore Default Official Plans".to_string(),
+                    Some("Top 100 + Interview 150; keep local lists".to_string()),
                 ),
             ]
         };
@@ -1924,11 +2026,19 @@ impl App {
         });
     }
 
-    fn prompt_remove_saved_plan(&self) {
+    fn prompt_remove_saved_plan(&mut self, local: bool) {
         let ep = self.endpoint();
         let cn = self.is_zh();
-        let saved = self.prefs.plans_for(ep);
+        let saved: Vec<_> = self.prefs.plans_for(ep).into_iter()
+            .filter(|entry| entry.is_local() == local).collect();
         if saved.is_empty() {
+            self.info_banner = Some(match (cn, local) {
+                (true, true) => "没有可删除的本地题单。",
+                (true, false) => "没有可移除的官方题单。",
+                (false, true) => "No local lists to delete.",
+                (false, false) => "No official plans to remove.",
+            }.to_owned());
+            self.render_explorer();
             return;
         }
         let pick_items: Vec<(String, Option<String>)> = saved
@@ -1951,11 +2061,17 @@ impl App {
             })
             .collect();
 
-        let title = if cn { "删除题单" } else { "Remove Study Plan" };
-        let placeholder = if cn {
-            "选择要从侧边栏移除的题单..."
-        } else {
-            "Pick a study plan to remove..."
+        let title = match (cn, local) {
+            (true, true) => "删除本地题单",
+            (true, false) => "移除官方题单",
+            (false, true) => "Delete Local List",
+            (false, false) => "Remove Official Plan",
+        };
+        let placeholder = match (cn, local) {
+            (true, true) => "选择要删除的本地题单（不会删除题解文件或账号收藏）",
+            (true, false) => "选择要从侧边栏移除的官方题单",
+            (false, true) => "Select a local list (solutions and account favorites are kept)",
+            (false, false) => "Select an official plan to remove from the sidebar",
         };
 
         let winc = self.winc.clone();
@@ -1966,6 +2082,7 @@ impl App {
                     let _ = tx.send(InternalEvent::PlanRemoveChosen {
                         endpoint: ep,
                         slug: entry.slug.clone(),
+                        local,
                     });
                 }
             }
@@ -3409,6 +3526,8 @@ impl App {
                             self.tag_pages.clear();
                             self.plan_details.clear();
                             self.reload_expanded_shared_lists();
+                            self.reset_account_favorites();
+                            self.ensure_account_favorites_loaded();
                             self.update_explorer_badge();
                             self.render_all_open_pages();
                             self.spawn_fetch_catalog_batch(0, false, Some(0));
@@ -3695,6 +3814,40 @@ impl App {
                     }
                 }
             }
+            InternalEvent::AccountFavoritesLoaded { generation, result } => {
+                if generation != self.account_favorites.generation || self.endpoint() != Endpoint::Cn || self.current_session().is_none() {
+                    return;
+                }
+                self.account_favorites.loading = false;
+                match result {
+                    Ok(lists) => {
+                        let expanded_shared: Vec<_> = lists.iter()
+                            .filter(|list| self.expanded_nodes.contains(&format!("plan:shared:{}", list.slug)))
+                            .map(|list| list.slug.clone()).collect();
+                        self.account_favorites.lists = Some(lists);
+                        for slug in expanded_shared {
+                            self.reveal_account_list(&slug);
+                        }
+                    }
+                    Err(err) => self.account_favorites.error = Some(err),
+                }
+                self.render_explorer();
+            }
+            InternalEvent::AccountFavoriteDetailLoaded { generation, slug, result } => {
+                if generation != self.account_favorites.generation || self.endpoint() != Endpoint::Cn || self.current_session().is_none() {
+                    return;
+                }
+                self.account_favorites.loading_details.remove(&slug);
+                match result {
+                    Ok(detail) => { self.account_favorites.details.insert(slug, detail); }
+                    Err(err) => self.catalog_error = Some(if self.is_zh() {
+                        format!("加载收藏题单失败：{err}")
+                    } else {
+                        format!("Could not load saved problem list: {err}")
+                    }),
+                }
+                self.render_explorer();
+            }
             InternalEvent::StudyPlanDetailLoaded {
                 endpoint,
                 gen,
@@ -3708,13 +3861,15 @@ impl App {
                 if self.loading_plan.as_deref() == Some(slug.as_str()) {
                     self.loading_plan = None;
                 }
+                if add_to_saved {
+                    if !self.pending_plan_imports.remove(&slug) {
+                        return;
+                    }
+                } else if !self.prefs.plans_for(endpoint).iter().any(|p| p.slug == slug) {
+                    return;
+                }
                 match result {
                     Ok(detail) => {
-                        if !add_to_saved && detail.slug.starts_with("shared:")
-                            && !self.prefs.plans_for(endpoint).iter().any(|p| p.slug == detail.slug)
-                        {
-                            return; // A refresh completed after the list was removed.
-                        }
                         if add_to_saved || detail.slug.starts_with("shared:") {
                             let mut prefs = self.prefs.clone();
                             if update_saved_plan(&mut prefs, endpoint, &detail, add_to_saved) {
@@ -3737,7 +3892,11 @@ impl App {
                             } else {
                                 format!("Added study plan \"{}\"", detail.name)
                             });
+                            self.expand_saved_list_group(&detail.slug);
                             self.expanded_nodes.insert(format!("plan:{}", detail.slug));
+                            if let Some(shared_slug) = detail.slug.strip_prefix("shared:") {
+                                self.reveal_account_list(shared_slug);
+                            }
                         }
                         self.plan_details.insert(detail.slug.clone(), detail);
                         self.catalog_error = None;
@@ -3764,8 +3923,10 @@ impl App {
                 if self.loading_plan.as_deref() == Some(slug.as_str()) {
                     self.loading_plan = None;
                 }
-                self.custom_plan_items.insert(slug, items);
-                self.render_explorer();
+                if self.prefs.plans_for(endpoint).iter().any(|p| p.slug == slug && p.is_custom) {
+                    self.custom_plan_items.insert(slug, items);
+                    self.render_explorer();
+                }
             }
             InternalEvent::AccountMenuChosen { endpoint, choice } => {
                 if endpoint != self.endpoint() {
@@ -3829,15 +3990,19 @@ impl App {
                             }
                         });
                     }
-                    3 => self.prompt_remove_saved_plan(),
-                    4 => {
-                        let defaults = default_study_plans(endpoint);
+                    3 => self.prompt_remove_saved_plan(true),
+                    4 => self.prompt_remove_saved_plan(false),
+                    5 => {
+                        let mut defaults = default_study_plans(endpoint);
+                        defaults.extend(self.prefs.plans_for(endpoint).into_iter()
+                            .filter(|entry| entry.is_local()));
                         self.prefs.set_plans_for(endpoint, defaults);
+                        self.pending_plan_imports.retain(|slug| slug.starts_with("shared:"));
                         let _ = save_preferences(&self.prefs);
                         self.info_banner = Some(if cn {
-                            "已恢复默认推荐题单（Hot 100 + 面试经典 150）".to_string()
+                            "已恢复默认官方题单，保留本地题单。".to_string()
                         } else {
-                            "Restored default study plans".to_string()
+                            "Restored default official plans; local lists kept.".to_string()
                         });
                         self.render_explorer();
                     }
@@ -3864,30 +4029,46 @@ impl App {
                 } else {
                     format!("Added study plan \"{}\"", summary.name)
                 });
+                self.expand_saved_list_group(&summary.slug);
                 self.loading_plan = Some(summary.slug.clone());
                 self.render_explorer();
                 self.spawn_fetch_study_plan_detail(&summary.slug, false);
             }
-            InternalEvent::PlanRemoveChosen { endpoint, slug } => {
+            InternalEvent::PlanRemoveChosen { endpoint, slug, local } => {
                 if endpoint != self.endpoint() {
                     return;
                 }
                 let mut saved = self.prefs.plans_for(endpoint);
-                let removed_name = saved
-                    .iter()
-                    .find(|p| p.slug == slug)
-                    .map(|p| p.name.clone())
-                    .unwrap_or_else(|| slug.clone());
-                saved.retain(|p| p.slug != slug);
-                self.prefs.set_plans_for(endpoint, saved);
-                let _ = save_preferences(&self.prefs);
+                let Some(index) = saved.iter().position(|p| p.slug == slug && p.is_local() == local) else {
+                    return;
+                };
+                let removed = saved.remove(index);
+                let mut prefs = self.prefs.clone();
+                prefs.set_plans_for(endpoint, saved);
+                if save_preferences(&prefs).is_err() {
+                    self.catalog_error = Some(if self.is_zh() {
+                        "无法保存题单配置，题单未删除。".to_string()
+                    } else {
+                        "Could not save list preferences; the list was not removed.".to_string()
+                    });
+                    self.render_explorer();
+                    return;
+                }
+                self.prefs = prefs;
                 self.expanded_nodes.remove(&format!("plan:{slug}"));
+                self.expanded_nodes.retain(|id| !id.starts_with(&format!("plan_sg:{slug}:")));
                 self.custom_plan_items.remove(&slug);
                 self.plan_details.remove(&slug);
-                self.info_banner = Some(if self.is_zh() {
-                    format!("已删除题单「{removed_name}」")
-                } else {
-                    format!("Removed study plan \"{removed_name}\"")
+                self.pending_plan_imports.remove(&slug);
+                if self.loading_plan.as_deref() == Some(&slug) {
+                    self.loading_plan = None;
+                }
+                self.catalog_error = None;
+                self.info_banner = Some(match (self.is_zh(), local) {
+                    (true, true) => format!("已删除本地题单「{}」，题解文件和账号收藏不受影响。", removed.name),
+                    (true, false) => format!("已移除官方题单「{}」", removed.name),
+                    (false, true) => format!(r#"Deleted local list "{}"; solutions and account favorites are kept."#, removed.name),
+                    (false, false) => format!(r#"Removed official plan "{}""#, removed.name),
                 });
                 self.render_explorer();
             }
@@ -3915,6 +4096,22 @@ impl App {
                         "Invalid study plan slug or URL".to_string()
                     });
                     self.render_explorer();
+                    return;
+                }
+                if let Some(shared_slug) = slug.strip_prefix("shared:") {
+                    if self.reveal_account_list(shared_slug) {
+                        self.catalog_error = None;
+                        self.info_banner = Some(if self.is_zh() {
+                            "此题单已在「我的题单」中。".to_string()
+                        } else {
+                            "This list is already in My Problem Lists.".to_string()
+                        });
+                        self.render_explorer();
+                        return;
+                    }
+                }
+                self.expand_saved_list_group(&slug);
+                if !self.pending_plan_imports.insert(slug.clone()) {
                     return;
                 }
                 self.loading_plan = Some(slug.clone());
@@ -3947,6 +4144,7 @@ impl App {
                 saved.push(entry.clone());
                 self.prefs.set_plans_for(endpoint, saved);
                 let _ = save_preferences(&self.prefs);
+                self.expand_saved_list_group(&slug);
                 self.expanded_nodes.insert(format!("plan:{slug}"));
                 self.loading_plan = Some(slug);
                 self.info_banner = Some(if zh {
@@ -4670,6 +4868,7 @@ impl App {
             tag_totals: &self.tag_totals,
             loading_tag_bucket: self.loading_tag_bucket.as_ref(),
             saved_plans: &saved_plans,
+            account_favorites: &self.account_favorites,
             plan_details: &self.plan_details,
             custom_plan_items: &self.custom_plan_items,
             loading_plan: self.loading_plan.as_deref(),
@@ -4819,6 +5018,9 @@ fn extract_slug_from_tree_item(item_id: &str) -> Option<&str> {
 fn default_expanded_nodes() -> HashSet<String> {
     let mut set = HashSet::new();
     set.insert("group:plans".to_string());
+    set.insert("group:official_plans".to_string());
+    set.insert("group:account_favorites".to_string());
+    set.insert("group:local_plans".to_string());
     set.insert("bucket:0".to_string());
     set
 }
@@ -5013,36 +5215,16 @@ mod tests {
     use super::*;
     #[test]
     fn shared_list_link_is_parsed_without_changing_case_or_site() {
-        assert_eq!(
-            shared_list_slug(
-                "https://leetcode.cn/problem-list/AbC123/?foo=bar",
-                Endpoint::Cn
-            )
-            .unwrap(),
-            Some("AbC123".to_owned())
-        );
-        assert_eq!(
-            shared_list_slug("https://leetcode.com/problem-list/my-list/", Endpoint::Com).unwrap(),
-            Some("my-list".to_owned())
-        );
+        assert_eq!(shared_list_slug("https://leetcode.cn/problem-list/AbC123/?foo=bar", Endpoint::Cn).unwrap(), Some("AbC123".to_owned()));
+        assert_eq!(shared_list_slug("https://leetcode.com/problem-list/my-list/", Endpoint::Com).unwrap(), Some("my-list".to_owned()));
         assert_eq!(shared_list_slug("leetcode-75", Endpoint::Cn).unwrap(), None);
-        assert_eq!(
-            shared_list_slug("https://leetcode.cn/studyplan/top-100-liked/", Endpoint::Cn).unwrap(),
-            None
-        );
-        assert!(
-            shared_list_slug("https://leetcode.com/problem-list/AbC123/", Endpoint::Cn).is_err()
-        );
-        assert!(
-            shared_list_slug("https://example.com/problem-list/AbC123/", Endpoint::Cn).is_err()
-        );
+        assert_eq!(shared_list_slug("https://leetcode.cn/studyplan/top-100-liked/", Endpoint::Cn).unwrap(), None);
+        assert!(shared_list_slug("https://leetcode.com/problem-list/AbC123/", Endpoint::Cn).is_err());
+        assert!(shared_list_slug("https://example.com/problem-list/AbC123/", Endpoint::Cn).is_err());
         assert!(shared_list_slug("https://leetcode.cn/problem-list/", Endpoint::Cn).is_err());
-        assert!(shared_list_slug(
-            "https://leetcode.cn/problem-list/AbC123/extra",
-            Endpoint::Cn
-        )
-        .is_err());
+        assert!(shared_list_slug("https://leetcode.cn/problem-list/AbC123/extra", Endpoint::Cn).is_err());
     }
+
 
     #[test]
     fn shared_list_saved_preferences_round_trip_and_site_isolation() {
@@ -5188,6 +5370,137 @@ mod tests {
         assert!(!other_proj.join(".winc-lc").exists());
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn account_catalog_renders_and_discards_stale_replies() {
+        let (client, mut rx) = WincClient::new_test();
+        let mut app = App::new(client).unwrap();
+        app.settings.endpoint = Endpoint::Cn;
+        app.sessions.set(UserSession {
+            endpoint: Endpoint::Cn, username: "test".to_owned(),
+            is_premium: false, cookie_header: String::new(), csrf_token: String::new(),
+        });
+        let generation = app.account_favorites.generation;
+        app.account_favorites.loading = true;
+        let favorite = AccountFavorite {
+            slug: "list123".to_owned(), name: "Fixture favorite".to_owned(),
+            question_num: 12, collected: true,
+        };
+        app.handle_internal_event(InternalEvent::AccountFavoritesLoaded {
+            generation, result: Ok(vec![favorite.clone()]),
+        });
+        assert!(!app.account_favorites.loading);
+        let mut renders = Vec::new();
+        while let Ok(message) = rx.try_recv() { renders.push(message); }
+        assert!(renders.iter().any(|m| m.contains("account_plan:list123") && m.contains("Fixture favorite")));
+        assert!(!app.prefs.plans_for(Endpoint::Cn).iter().any(|p| p.slug == "list123"));
+
+        // Refresh/sign-out/site switch invalidate earlier responses even for the same endpoint.
+        app.expanded_nodes.insert("account_plan:list123".to_owned());
+        app.reset_account_favorites();
+        assert!(!app.expanded_nodes.contains("account_plan:list123"));
+        assert!(app.account_favorites.lists.is_none());
+        app.handle_internal_event(InternalEvent::AccountFavoritesLoaded {
+            generation, result: Ok(vec![favorite]),
+        });
+        assert!(app.account_favorites.lists.is_none());
+    }
+
+    #[tokio::test]
+    async fn unified_plan_tree_groups_sources_and_hides_only_matching_shared_lists() {
+        fn find<'a>(value: &'a Value, id: &str) -> Option<&'a Value> {
+            if value.get("id").and_then(Value::as_str) == Some(id) {
+                return Some(value);
+            }
+            match value {
+                Value::Array(items) => items.iter().find_map(|item| find(item, id)),
+                Value::Object(fields) => fields.values().find_map(|item| find(item, id)),
+                _ => None,
+            }
+        }
+        let (client, mut rx) = WincClient::new_test();
+        let mut app = App::new(client).unwrap();
+        app.prefs = UserPreferencesCache::default();
+        app.settings.endpoint = Endpoint::Cn;
+        app.sessions = StoredSessions::default();
+        app.sessions.set(UserSession {
+            endpoint: Endpoint::Cn, username: "test".into(), is_premium: false,
+            cookie_header: String::new(), csrf_token: String::new(),
+        });
+        let mut saved = app.prefs.plans_for(Endpoint::Cn);
+        for (slug, name, custom) in [
+            ("shared:matching", "Local copy", false),
+            ("shared:other", "Other shared", false),
+            ("custom:matching", "Custom", true),
+            ("shared:Matching", "Case-sensitive different list", false),
+        ] {
+            saved.push(SavedPlanEntry { slug: slug.into(), name: name.into(), is_custom: custom,
+                problem_ids: if custom { vec!["1".into()] } else { Vec::new() } });
+        }
+        app.prefs.set_plans_for(Endpoint::Cn, saved);
+        app.account_favorites.lists = Some(vec![AccountFavorite { slug: "matching".into(),
+            name: "Account copy".into(), question_num: 0, collected: true }]);
+        app.render_explorer();
+        let msg: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        let root = find(&msg, "group:plans").unwrap();
+        let official = find(root, "group:official_plans").unwrap();
+        let account = find(root, "group:account_favorites").unwrap();
+        let local = find(root, "group:local_plans").unwrap();
+        assert!(find(official, "plan:top-100-liked").is_some());
+        assert!(find(account, "account_plan:matching").is_some());
+        assert!(find(local, "plan:shared:matching").is_none());
+        assert!(find(local, "plan:shared:other").is_some());
+        assert!(find(local, "plan:shared:Matching").is_some());
+        assert!(find(local, "plan:custom:matching").is_some());
+        assert!(find(root, "action:manage_plans").is_some());
+        assert!(app.prefs.plans_for(Endpoint::Cn).iter().any(|p| p.slug == "shared:matching"));
+
+        let saved_count = app.prefs.plans_for(Endpoint::Cn).len();
+        app.handle_internal_event(InternalEvent::PlanSlugSubmitted {
+            endpoint: Endpoint::Cn,
+            raw: "https://leetcode.cn/problem-list/matching/".into(),
+        });
+        assert!(app.expanded_nodes.contains("account_plan:matching"));
+        assert!(app.loading_plan.is_none());
+        assert_eq!(app.prefs.plans_for(Endpoint::Cn).len(), saved_count);
+        while rx.try_recv().is_ok() {}
+        app.reset_account_favorites();
+        app.sessions = StoredSessions::default();
+        app.render_explorer();
+        let msg: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        let local = find(&msg, "group:local_plans").unwrap();
+        assert!(find(local, "plan:shared:matching").is_some());
+        assert!(find(&msg, "account_plan:matching").is_none());
+    }
+
+    #[tokio::test]
+    async fn removed_list_ignores_stale_results_and_wrong_category() {
+        let (client, _rx) = WincClient::new_test();
+        let mut app = App::new(client).unwrap();
+        app.prefs = UserPreferencesCache::default();
+        app.settings.endpoint = Endpoint::Cn;
+        let gen = app.endpoint_gen;
+        // A stale event for an official list cannot be used by the local deletion picker.
+        app.handle_internal_event(InternalEvent::PlanRemoveChosen {
+            endpoint: Endpoint::Cn, slug: "top-100-liked".into(), local: true,
+        });
+        assert!(app.prefs.plans_for(Endpoint::Cn).iter().any(|p| p.slug == "top-100-liked"));
+        // Neither a load nor an import reply may resurrect a removed local list.
+        let slug = "shared:removed".to_owned();
+        for add_to_saved in [false, true] {
+            app.handle_internal_event(InternalEvent::StudyPlanDetailLoaded {
+                endpoint: Endpoint::Cn, gen, slug: slug.clone(), add_to_saved,
+                result: Ok(StudyPlanDetail { slug: slug.clone(), name: "Removed".into(),
+                    question_num: 0, premium_only: false, sub_groups: Vec::new() }),
+            });
+            assert!(!app.plan_details.contains_key(&slug));
+            assert!(!app.prefs.plans_for(Endpoint::Cn).iter().any(|p| p.slug == slug));
+        }
+        app.handle_internal_event(InternalEvent::CustomPlanResolved {
+            endpoint: Endpoint::Cn, gen, slug: "custom:removed".into(), items: Vec::new(),
+        });
+        assert!(!app.custom_plan_items.contains_key("custom:removed"));
     }
 
     #[tokio::test]

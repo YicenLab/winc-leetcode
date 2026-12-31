@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum Endpoint {
@@ -544,6 +544,35 @@ impl TagCategoryGroup {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct AccountFavorite {
+    pub slug: String,
+    pub name: String,
+    pub question_num: usize,
+    pub collected: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct AccountFavoritesState {
+    pub generation: u64,
+    pub lists: Option<Vec<AccountFavorite>>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub details: HashMap<String, StudyPlanDetail>,
+    pub loading_details: HashSet<String>,
+}
+
+impl AccountFavoritesState {
+    pub fn contains(&self, slug: &str) -> bool {
+        self.lists.as_ref().is_some_and(|lists| lists.iter().any(|entry| entry.slug == slug))
+    }
+
+    pub fn reset(&mut self) {
+        let generation = self.generation.wrapping_add(1);
+        *self = Self { generation, ..Self::default() };
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StudyPlanSummary {
     pub slug: String,
@@ -578,6 +607,12 @@ pub struct SavedPlanEntry {
     /// Only used when `is_custom == true`: frontend IDs or slugs added by the user.
     #[serde(default)]
     pub problem_ids: Vec<String>,
+}
+
+impl SavedPlanEntry {
+    pub fn is_local(&self) -> bool {
+        self.is_custom || self.slug.starts_with("shared:")
+    }
 }
 
 pub fn default_study_plans(endpoint: Endpoint) -> Vec<SavedPlanEntry> {

@@ -6,7 +6,7 @@ use crate::html2md::{
     SolutionSegment,
 };
 use crate::models::{
-    DailyChallenge, Difficulty, DifficultyCounts, Endpoint, JudgeResult, ProblemDetail,
+    AccountFavoritesState, DailyChallenge, Difficulty, DifficultyCounts, Endpoint, JudgeResult, ProblemDetail,
     ProblemStatus, ProblemSummary, SavedPlanEntry, SolutionArticle, SolutionSummary,
     StudyPlanDetail, TagCategoryGroup, TopicTagInfo, UserProgressCounts, UserSession,
 };
@@ -85,6 +85,7 @@ pub struct ExplorerRenderCtx<'a> {
     pub tag_totals: &'a HashMap<String, usize>,
     pub loading_tag_bucket: Option<&'a (String, usize)>,
     pub saved_plans: &'a [SavedPlanEntry],
+    pub account_favorites: &'a AccountFavoritesState,
     pub plan_details: &'a HashMap<String, StudyPlanDetail>,
     pub custom_plan_items: &'a HashMap<String, Vec<ProblemSummary>>,
     pub loading_plan: Option<&'a str>,
@@ -919,7 +920,7 @@ fn build_browse_tree_items(
         None,
     ));
 
-    // 3. Curated Study Plans (Hot 100 / Top Interview 150 + inline Manage Plans action)
+    // 3. One list entry point for official plans, account lists and local lists.
     roots.push(build_study_plans_section(ctx, cn));
 
     // ---- Layer 2: Full Catalog (All -> Difficulty -> Tags) ----
@@ -1118,10 +1119,69 @@ fn build_browse_tree_items(
     roots
 }
 
+fn build_account_favorites_section(ctx: &ExplorerRenderCtx<'_>, cn: bool) -> Value {
+    let state = ctx.account_favorites;
+    let mut children = Vec::new();
+    let status = if ctx.session.is_none() {
+        if cn { "登录后自动同步".to_owned() } else { "Sign in to sync".to_owned() }
+    } else if state.loading {
+        if cn { "同步中…".to_owned() } else { "Syncing…".to_owned() }
+    } else if state.error.is_some() {
+        if cn { "同步失败，请刷新或重新登录".to_owned() } else { "Sync failed; refresh or sign in again".to_owned() }
+    } else if let Some(lists) = &state.lists {
+        for entry in lists {
+            let id = format!("account_plan:{}", entry.slug);
+            let loaded = state.details.get(&entry.slug);
+            let expanded = ctx.expanded_nodes.contains(&id);
+            let label = match (cn, entry.collected) {
+                (true, true) => "已收藏", (true, false) => "我创建的",
+                (false, true) => "Collected", (false, false) => "Created",
+            };
+            let detail = if state.loading_details.contains(&entry.slug) {
+                if cn { "加载中…".to_owned() } else { "Loading…".to_owned() }
+            } else if let Some(loaded) = loaded {
+                let solved = loaded.sub_groups.iter().flat_map(|g| &g.questions).filter(|p| p.status == ProblemStatus::Solved).count();
+                format!("{label} · {solved}/{}", loaded.question_num)
+            } else { label.to_owned() };
+            let questions = if expanded {
+                loaded.map(|d| d.sub_groups.iter().flat_map(|g| &g.questions)
+                    .map(|p| problem_leaf_item(&format!("account_{}", entry.slug), p, cn)).collect())
+            } else { None };
+            children.push(tree_item(&id, &entry.name, Some(&detail), Some("winc:list"), None,
+                Some(loaded.map(|d| d.question_num).unwrap_or(entry.question_num)), None,
+                Some(expanded), Some(entry.question_num > 0), questions));
+        }
+        if cn { format!("{} 个题单", lists.len()) } else { format!("{} lists", lists.len()) }
+    } else {
+        if cn { "等待同步".to_owned() } else { "Waiting to sync".to_owned() }
+    };
+    if ctx.session.is_some() && !state.loading {
+        children.push(tree_item("action:refresh_account_favorites", if cn { "刷新我的题单" } else { "Refresh my lists" },
+            None, Some("winc:refresh"), None, None, None, None, None, None));
+    }
+    tree_item("group:account_favorites", if cn { "我的题单" } else { "My Problem Lists" },
+        Some(&status), Some("winc:list"), None, None, None,
+        Some(ctx.expanded_nodes.contains("group:account_favorites")), None, Some(children))
+}
+
 fn build_study_plans_section(ctx: &ExplorerRenderCtx<'_>, cn: bool) -> Value {
-    let mut plan_nodes: Vec<Value> = Vec::new();
+    let mut official_nodes = Vec::new();
+    let mut local_nodes = Vec::new();
 
     for (p_idx, entry) in ctx.saved_plans.iter().enumerate() {
+        let shared_slug = entry.slug.strip_prefix("shared:");
+        // Account lists are the primary view. Hide only exact, same-site shared
+        // links; the locally saved entry remains intact for use after sign-out.
+        if !entry.is_custom && ctx.endpoint == Endpoint::Cn && ctx.session.is_some()
+            && shared_slug.is_some_and(|slug| ctx.account_favorites.contains(slug))
+        {
+            continue;
+        }
+        let plan_nodes = if entry.is_local() {
+            &mut local_nodes
+        } else {
+            &mut official_nodes
+        };
         let plan_id = format!("plan:{}", entry.slug);
         let is_expanded = ctx.expanded_nodes.contains(&plan_id);
         let is_loading = ctx.loading_plan == Some(entry.slug.as_str());
@@ -1320,45 +1380,35 @@ fn build_study_plans_section(ctx: &ExplorerRenderCtx<'_>, cn: bool) -> Value {
         }
     }
 
-    // Always place contextual "Manage Study Plans" action right inside Study Plans!
-    plan_nodes.push(tree_item(
-        "action:manage_plans",
-        if cn { "管理题单" } else { "Manage Study Plans" },
-        Some(if cn { "添加 / 删除" } else { "add / remove" }),
-        Some("winc:add"),
-        None,
-        None,
-        Some(if cn {
-            "添加力扣官方免费题单、自定义题单或删除已有题单"
-        } else {
-            "Add official free study plans, custom lists, or remove saved plans"
-        }),
-        None,
-        None,
-        None,
-    ));
-
-    let plans_detail = if ctx.saved_plans.is_empty() {
-        None
-    } else {
-        Some(if cn {
-            format!("{} 个题单", ctx.saved_plans.len())
-        } else {
-            format!("{} lists", ctx.saved_plans.len())
-        })
+    let group = |id: &str, label: &str, nodes: Vec<Value>| {
+        let count = nodes.len();
+        tree_item(id, label, None, Some("winc:list"), None, Some(count), None,
+            Some(ctx.expanded_nodes.contains(id)), None, Some(nodes))
     };
-
+    let mut sections = vec![group("group:official_plans",
+        if cn { "官方推荐" } else { "Official Plans" }, official_nodes)];
+    if ctx.endpoint == Endpoint::Cn {
+        sections.push(build_account_favorites_section(ctx, cn));
+    }
+    sections.push(group("group:local_plans",
+        if cn { "本地题单" } else { "Local Lists" }, local_nodes));
+    sections.push(tree_item(
+        "action:manage_plans",
+        if cn { "管理题单" } else { "Manage Lists" },
+        Some(if cn { "添加 / 删除" } else { "add / remove" }),
+        Some("winc:add"), None, None,
+        Some(if cn {
+            "添加官方题单、导入分享链接、新建或删除本地题单；账号题单只读"
+        } else {
+            "Add official plans, import shared links, create or remove local lists; account lists are read-only"
+        }),
+        None, None, None,
+    ));
     tree_item(
         "group:plans",
-        if cn { "精选题单" } else { "Study Plans" },
-        plans_detail.as_deref(),
-        Some("winc:list"),
-        None,
-        None,
-        None,
-        Some(true),
-        None,
-        Some(plan_nodes),
+        if cn { "题单" } else { "Problem Lists" },
+        None, Some("winc:list"), None, None, None,
+        Some(ctx.expanded_nodes.contains("group:plans")), None, Some(sections),
     )
 }
 

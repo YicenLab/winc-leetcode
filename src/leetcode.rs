@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::models::{
-    CodeSnippet, DailyChallenge, Difficulty, DifficultyCounts, Endpoint, JudgeResult,
+    AccountFavorite, CodeSnippet, DailyChallenge, Difficulty, DifficultyCounts, Endpoint, JudgeResult,
     ProblemDetail, ProblemStatus, ProblemSummary, SolutionArticle, SolutionSummary,
     StudyPlanDetail, StudyPlanSubGroup, StudyPlanSummary, TagCategoryGroup, TopicTag,
     TopicTagInfo, UserProgressCounts, UserSession,
@@ -837,6 +837,22 @@ query studyPlanV2Detail($slug: String!) {
             premium_only: det["premiumOnly"].as_bool().unwrap_or(false),
             sub_groups,
         })
+    }
+
+    /// Lists the signed-in user's saved problem lists, using the CN website's read-only catalog.
+    pub async fn fetch_account_favorites(&self, session: &UserSession) -> Result<Vec<AccountFavorite>> {
+        if session.endpoint != Endpoint::Cn {
+            return Err(anyhow!("Account favorite lists are currently supported on LeetCode CN only"));
+        }
+        let query = r#"
+query myFavoriteList {
+  userStatus { isSignedIn }
+  myCollectedFavoriteList { hasMore totalLength favorites { slug name questionNumber } }
+  myCreatedFavoriteList { hasMore totalLength favorites { slug name questionNumber } }
+}
+"#;
+        let response = self.graphql(Endpoint::Cn, Some(session), Some("myFavoriteList"), query, json!({})).await?;
+        parse_account_favorites(&response)
     }
 
     /// Loads a shared problem list without modifying the account or source list.
@@ -2260,6 +2276,35 @@ fn current_time_label() -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
+fn parse_account_favorites(response: &Value) -> Result<Vec<AccountFavorite>> {
+    if response["errors"].as_array().is_some_and(|errors| !errors.is_empty()) {
+        return Err(anyhow!("Incomplete account list catalog"));
+    }
+    if response["data"]["userStatus"]["isSignedIn"].as_bool() != Some(true) {
+        return Err(anyhow!("Account session expired — please sign in again"));
+    }
+    let mut result = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (key, collected) in [("myCollectedFavoriteList", true), ("myCreatedFavoriteList", false)] {
+        let group = &response["data"][key];
+        let items = group["favorites"].as_array().ok_or_else(|| anyhow!("Favorite lists unavailable"))?;
+        let total = group["totalLength"].as_u64().ok_or_else(|| anyhow!("Favorite list count unavailable"))?;
+        if group["hasMore"].as_bool() != Some(false) || total != items.len() as u64 {
+            return Err(anyhow!("Incomplete favorite list catalog"));
+        }
+        for item in items {
+            let slug = item["slug"].as_str().filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+                .ok_or_else(|| anyhow!("Invalid favorite list identifier"))?;
+            let name = item["name"].as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| anyhow!("Missing favorite list name"))?;
+            let question_num = item["questionNumber"].as_u64().ok_or_else(|| anyhow!("Missing favorite question count"))?;
+            if seen.insert(slug.to_owned()) {
+                result.push(AccountFavorite { slug: slug.to_owned(), name: name.to_owned(), question_num: question_num as usize, collected });
+            }
+        }
+    }
+    Ok(result)
+}
+
 fn has_graphql_errors(resp: &Value) -> bool {
     resp["errors"]
         .as_array()
@@ -2355,6 +2400,40 @@ impl SharedListPages {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn account_favorites_show_collected_before_created_and_keep_empty_lists() {
+        let response = json!({"data":{
+            "userStatus":{"isSignedIn":true},
+            "myCollectedFavoriteList":{"hasMore":false,"totalLength":1,"favorites":[
+                {"slug":"GixrYJKi","name":"Graph","questionNumber":150}
+            ]},
+            "myCreatedFavoriteList":{"hasMore":false,"totalLength":2,"favorites":[
+                {"slug":"mine","name":"My list","questionNumber":0},
+                {"slug":"GixrYJKi","name":"duplicate","questionNumber":150}
+            ]}
+        }});
+        let lists = parse_account_favorites(&response).unwrap();
+        assert_eq!(lists.len(), 2);
+        assert_eq!(lists[0].slug, "GixrYJKi");
+        assert!(lists[0].collected);
+        assert_eq!(lists[1].question_num, 0);
+        assert!(!lists[1].collected);
+    }
+
+    #[test]
+    fn account_favorites_reject_partial_or_unauthenticated_catalog() {
+        let response = json!({"data":{
+            "userStatus":{"isSignedIn":true},
+            "myCollectedFavoriteList":{"hasMore":true,"totalLength":2,"favorites":[]},
+            "myCreatedFavoriteList":{"hasMore":false,"totalLength":0,"favorites":[]}
+        }});
+        assert!(parse_account_favorites(&response).is_err());
+        assert!(parse_account_favorites(&json!({"data":null})).is_err());
+        let mut stale = response;
+        stale["data"]["userStatus"]["isSignedIn"] = json!(false);
+        assert!(parse_account_favorites(&stale).unwrap_err().to_string().contains("sign in"));
+    }
+
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     #[test]
