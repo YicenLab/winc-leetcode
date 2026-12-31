@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Import shared LeetCode problem-list URLs from the existing Add by Slug / URL menu.
+- Added read-only automatic sync of saved and created problem lists for signed-in LeetCode CN accounts.
+- **Unified Problem Lists**: Group official plans, account lists and local lists under one entry, hide identical shared links while synced, and keep saved links and custom lists intact.
+
 ## 0.1.2 - 2026-12-31
 
 - **Site-Isolated Manual Cookies**: Split the manual Cookie setting into separate `cookieCn` (`leetcode.cn`) and `cookieCom` (`leetcode.com`) secrets so switching endpoints never sends one site's session cookie to the other.

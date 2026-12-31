@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::models::{
-    CodeSnippet, DailyChallenge, Difficulty, DifficultyCounts, Endpoint, JudgeResult,
+    AccountFavorite, AccountFavoriteCatalog, CodeSnippet, DailyChallenge, Difficulty, DifficultyCounts, Endpoint, JudgeResult,
     ProblemDetail, ProblemStatus, ProblemSummary, SolutionArticle, SolutionSummary,
     StudyPlanDetail, StudyPlanSubGroup, StudyPlanSummary, TagCategoryGroup, TopicTag,
     TopicTagInfo, UserProgressCounts, UserSession,
@@ -836,6 +836,122 @@ query studyPlanV2Detail($slug: String!) {
             question_num: total_q,
             premium_only: det["premiumOnly"].as_bool().unwrap_or(false),
             sub_groups,
+        })
+    }
+
+    /// Lists the signed-in user's saved problem lists, using the CN website's read-only catalog.
+    pub async fn fetch_account_favorites(&self, session: &UserSession) -> Result<AccountFavoriteCatalog> {
+        if session.endpoint != Endpoint::Cn {
+            return Err(anyhow!("Account favorite lists are currently supported on LeetCode CN only"));
+        }
+        // The CN website's catalog query does not expose paging arguments
+        // (unlike favoriteQuestionList). Do not send unsupported skip/limit.
+        let query = r#"
+query myFavoriteList {
+  userStatus { isSignedIn }
+  myCollectedFavoriteList { hasMore totalLength favorites { slug name questionNumber } }
+  myCreatedFavoriteList { hasMore totalLength favorites { slug name questionNumber } }
+}
+"#;
+        let response = self.graphql(Endpoint::Cn, Some(session), Some("myFavoriteList"), query, json!({})).await?;
+        parse_account_favorites(&response)
+    }
+
+    /// Loads a shared problem list without modifying the account or source list.
+    pub async fn fetch_shared_list_detail(
+        &self,
+        endpoint: Endpoint,
+        session: Option<&UserSession>,
+        slug: &str,
+        zh: bool,
+    ) -> Result<StudyPlanDetail> {
+        const PAGE_SIZE: usize = 100;
+        const MAX_QUESTIONS: usize = 10_000;
+        const MAX_PAGES: usize = 200;
+        let unavailable = || {
+            anyhow!(if zh {
+                "无法读取分享题单，请确认链接有效、题单可访问，并在需要时登录。"
+            } else {
+                "Cannot access shared list. Check the link and access permissions, and sign in if needed."
+            })
+        };
+        let incomplete = || {
+            anyhow!(if zh {
+                "分享题单数据不完整或已发生变化，请刷新后重试。"
+            } else {
+                "Shared list data is incomplete or has changed. Refresh and try again."
+            })
+        };
+        let detail_query = r#"
+query favoriteDetailV2($favoriteSlug: String!) {
+  favoriteDetailV2(favoriteSlug: $favoriteSlug) { name questionNumber }
+}
+"#;
+        let detail = self
+            .graphql(
+                endpoint,
+                session,
+                Some("favoriteDetailV2"),
+                detail_query,
+                json!({"favoriteSlug": slug}),
+            )
+            .await
+            .map_err(|_| unavailable())?;
+        let (name, total) = parse_shared_list_detail(&detail).ok_or_else(unavailable)?;
+        if total == 0 {
+            return Err(anyhow!(if zh {
+                "此分享题单为空。"
+            } else {
+                "This shared list is empty."
+            }));
+        }
+        if total > MAX_QUESTIONS {
+            return Err(anyhow!(if zh {
+                "分享题单超过 10,000 道题，无法完整导入。"
+            } else {
+                "This shared list exceeds the 10,000-question import limit."
+            }));
+        }
+        let translated = if endpoint == Endpoint::Cn {
+            "translatedTitle"
+        } else {
+            ""
+        };
+        let query = format!(
+            r#"
+query favoriteQuestionList($favoriteSlug: String!, $skip: Int, $limit: Int) {{
+  favoriteQuestionList(favoriteSlug: $favoriteSlug, skip: $skip, limit: $limit) {{
+    totalLength
+    questions {{ questionFrontendId title titleSlug {translated} difficulty paidOnly status }}
+  }}
+}}
+"#
+        );
+        let mut pages = SharedListPages::new(total);
+        for _ in 0..MAX_PAGES {
+            if pages.questions.len() == total { break; }
+            let resp = self.graphql(
+                endpoint, session, Some("favoriteQuestionList"), &query,
+                json!({"favoriteSlug": slug, "skip": pages.questions.len(), "limit": PAGE_SIZE}),
+            ).await.map_err(|_| unavailable())?;
+            pages.append(&resp).map_err(|_| incomplete())?;
+        }
+        if pages.questions.len() != total { return Err(incomplete()); }
+
+        Ok(StudyPlanDetail {
+            slug: format!("shared:{slug}"),
+            name,
+            question_num: total,
+            premium_only: false,
+            sub_groups: vec![StudyPlanSubGroup {
+                slug: "questions".to_owned(),
+                name: if zh {
+                    "全部题目".to_owned()
+                } else {
+                    "All questions".to_owned()
+                },
+                questions: pages.questions,
+            }],
         })
     }
 
@@ -2165,10 +2281,271 @@ fn current_time_label() -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
+fn parse_account_favorites(response: &Value) -> Result<AccountFavoriteCatalog> {
+    if has_graphql_errors(response) {
+        return Err(anyhow!("Incomplete account list catalog"));
+    }
+    if response["data"]["userStatus"]["isSignedIn"].as_bool() != Some(true) {
+        return Err(anyhow!("Account session expired — please sign in again"));
+    }
+    let mut lists = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut partial = false;
+    for (key, collected) in [("myCollectedFavoriteList", true), ("myCreatedFavoriteList", false)] {
+        let group = &response["data"][key];
+        let items = group["favorites"].as_array().ok_or_else(|| anyhow!("Favorite lists unavailable"))?;
+        let total = group["totalLength"].as_u64().and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| anyhow!("Favorite list count unavailable"))?;
+        let has_more = group["hasMore"].as_bool().ok_or_else(|| anyhow!("Missing pagination status"))?;
+        if items.len() > total || has_more != (items.len() < total) {
+            return Err(anyhow!("Inconsistent favorite list catalog"));
+        }
+        // A server-capped catalog is still useful, but must not be presented
+        // as complete. The user can view missing lists on LeetCode's website
+        // or import an accessible shared URL manually.
+        partial |= has_more;
+        let mut group_seen = std::collections::HashSet::new();
+        for item in items {
+            let slug = item["slug"].as_str().filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+                .ok_or_else(|| anyhow!("Invalid favorite list identifier"))?;
+            let name = item["name"].as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| anyhow!("Missing favorite list name"))?;
+            let question_num = item["questionNumber"].as_u64().and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| anyhow!("Missing favorite question count"))?;
+            if !group_seen.insert(slug) { return Err(anyhow!("Duplicate account favorite list")); }
+            if seen.insert(slug.to_owned()) {
+                lists.push(AccountFavorite { slug: slug.to_owned(), name: name.to_owned(), question_num, collected });
+            }
+        }
+    }
+    Ok(AccountFavoriteCatalog { lists, partial })
+}
+
+fn has_graphql_errors(resp: &Value) -> bool {
+    resp["errors"]
+        .as_array()
+        .is_some_and(|errors| !errors.is_empty())
+}
+
+fn parse_shared_list_detail(resp: &Value) -> Option<(String, usize)> {
+    if has_graphql_errors(resp) {
+        return None;
+    }
+    let detail = &resp["data"]["favoriteDetailV2"];
+    let name = detail["name"].as_str()?.trim();
+    let total = usize::try_from(detail["questionNumber"].as_u64()?).ok()?;
+    if name.is_empty() {
+        return None;
+    }
+    Some((name.to_owned(), total))
+}
+
+fn parse_shared_list_page(resp: &Value) -> Result<(usize, Vec<ProblemSummary>)> {
+    if has_graphql_errors(resp) {
+        return Err(anyhow!("Partial shared list response"));
+    }
+    let list = &resp["data"]["favoriteQuestionList"];
+    let total = list["totalLength"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| anyhow!("Missing shared list total"))?;
+    let items = list["questions"]
+        .as_array()
+        .ok_or_else(|| anyhow!("Missing shared list questions"))?;
+    let questions = items
+        .iter()
+        .map(|item| {
+            let required = |field: &str| {
+                item[field]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow!("Missing shared list question field: {field}"))
+            };
+            Ok(ProblemSummary {
+                frontend_id: required("questionFrontendId")?.to_owned(),
+                title: required("title")?.to_owned(),
+                title_cn: item["translatedTitle"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                title_slug: required("titleSlug")?.to_owned(),
+                difficulty: Difficulty::from_str_loose(required("difficulty")?),
+                ac_rate: 0.0,
+                paid_only: item["paidOnly"].as_bool().unwrap_or(false),
+                status: ProblemStatus::from_api(item["status"].as_str()),
+                topic_tags: Vec::new(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((total, questions))
+}
+
+struct SharedListPages {
+    total: usize,
+    questions: Vec<ProblemSummary>,
+    seen: std::collections::HashSet<String>,
+}
+
+impl SharedListPages {
+    fn new(total: usize) -> Self {
+        Self {
+            total,
+            questions: Vec::new(),
+            seen: std::collections::HashSet::new(),
+        }
+    }
+
+    fn append(&mut self, resp: &Value) -> Result<()> {
+        let (total, page) = parse_shared_list_page(resp)?;
+        if total != self.total
+            || page.is_empty()
+            || page.len() > total.saturating_sub(self.questions.len())
+        {
+            return Err(anyhow!("Invalid shared list pagination"));
+        }
+        for item in page {
+            if !self.seen.insert(item.title_slug.clone()) {
+                return Err(anyhow!("Duplicate shared list question"));
+            }
+            self.questions.push(item);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn favorite_group(total: usize, more: bool, slugs: &[&str]) -> Value {
+        let favorites: Vec<_> = slugs.iter().map(|slug| json!({"slug":slug,"name":slug,"questionNumber":0})).collect();
+        json!({"hasMore":more,"totalLength":total,"favorites":favorites})
+    }
+
+    fn favorite_catalog(collected: Value, created: Value) -> Value {
+        json!({"data":{"userStatus":{"isSignedIn":true},"myCollectedFavoriteList":collected,"myCreatedFavoriteList":created}})
+    }
+
+    #[test]
+    fn account_favorites_keep_order_deduplicate_and_keep_empty_lists() {
+        let catalog = favorite_catalog(favorite_group(2, false, &["z", "a"]), favorite_group(2, false, &["mine", "z"]));
+        let result = parse_account_favorites(&catalog).unwrap();
+        assert!(!result.partial);
+        assert_eq!(result.lists.iter().map(|item| item.slug.as_str()).collect::<Vec<_>>(), ["z", "a", "mine"]);
+        assert!(result.lists[0].collected);
+        assert!(!result.lists[2].collected);
+        assert_eq!(result.lists[2].question_num, 0);
+    }
+
+    #[test]
+    fn account_favorites_report_server_capped_catalog_without_discarding_available_lists() {
+        let catalog = favorite_catalog(favorite_group(3, true, &["a", "b"]), favorite_group(1, false, &["mine"]));
+        let result = parse_account_favorites(&catalog).unwrap();
+        assert!(result.partial);
+        assert_eq!(result.lists.iter().map(|item| item.slug.as_str()).collect::<Vec<_>>(), ["a", "b", "mine"]);
+    }
+
+    #[test]
+    fn account_favorites_reject_inconsistent_duplicate_or_expired_catalogs() {
+        for group in [favorite_group(1, false, &["a", "b"]), favorite_group(3, false, &["a"]),
+            favorite_group(1, true, &["a"]), favorite_group(2, false, &["a", "a"])] {
+            assert!(parse_account_favorites(&favorite_catalog(group, favorite_group(0, false, &[]))).is_err());
+        }
+        assert!(parse_account_favorites(&json!({"data":null})).is_err());
+        let mut stale = favorite_catalog(favorite_group(0, false, &[]), favorite_group(0, false, &[]));
+        stale["data"]["userStatus"]["isSignedIn"] = json!(false);
+        assert!(parse_account_favorites(&stale).unwrap_err().to_string().contains("sign in"));
+    }
+
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn shared_list_page_parses_questions_and_rejects_incomplete_rows() {
+        let payload = json!({"data":{"favoriteQuestionList":{"totalLength":2,"questions":[
+            {"questionFrontendId":"42","title":"Trapping Rain Water","titleSlug":"trapping-rain-water","translatedTitle":"接雨水","difficulty":"Hard","paidOnly":false,"status":"AC"}
+        ]}}});
+        let (total, questions) = parse_shared_list_page(&payload).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(questions[0].frontend_id, "42");
+        assert_eq!(questions[0].title_slug, "trapping-rain-water");
+        let empty = json!({"data":{"favoriteQuestionList":{"totalLength":0,"questions":[]}}});
+        assert_eq!(parse_shared_list_page(&empty).unwrap().0, 0);
+        assert!(parse_shared_list_page(&json!({"data":null})).is_err());
+        assert!(parse_shared_list_page(
+            &json!({"data":{"favoriteQuestionList":{"totalLength":1,"questions":[{}]}}})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn shared_list_page_rejects_partial_graphql_response() {
+        let response = json!({
+            "data": {"favoriteQuestionList": {"totalLength": 1, "questions": [
+                {"questionFrontendId":"42","title":"Trapping Rain Water","titleSlug":"trapping-rain-water","difficulty":"Hard"}
+            ]}},
+            "errors": [{"message": "Partial response"}]
+        });
+        assert!(parse_shared_list_page(&response).is_err());
+    }
+
+    #[test]
+    fn shared_list_metadata_requires_real_name_and_count() {
+        let data =
+            json!({"data":{"favoriteDetailV2":{"name":"Graph practice","questionNumber":150}}});
+        assert_eq!(
+            parse_shared_list_detail(&data),
+            Some(("Graph practice".into(), 150))
+        );
+        for bad in [
+            json!({"data":{"favoriteDetailV2":null}}),
+            json!({"data":{"favoriteDetailV2":{"name":"","questionNumber":150}}}),
+            json!({"data":{"favoriteDetailV2":{"name":"Graph practice"}}}),
+            json!({"data":data["data"],"errors":[{"message":"Partial response"}]}),
+        ] {
+            assert!(parse_shared_list_detail(&bad).is_none());
+        }
+    }
+
+    fn shared_list_test_page(total: usize, ids: &[&str]) -> Value {
+        let questions: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                json!({
+                    "questionFrontendId":id, "title":id, "titleSlug":id, "difficulty":"Easy",
+                    "paidOnly":false, "status":"TO_DO"
+                })
+            })
+            .collect();
+        json!({"data":{"favoriteQuestionList":{"totalLength":total,"questions":questions}}})
+    }
+
+    #[test]
+    fn shared_list_pagination_preserves_order_and_rejects_bad_pages() {
+        let mut pages = SharedListPages::new(3);
+        pages
+            .append(&shared_list_test_page(3, &["9", "2"]))
+            .unwrap();
+        pages.append(&shared_list_test_page(3, &["1"])).unwrap();
+        assert_eq!(
+            pages
+                .questions
+                .iter()
+                .map(|q| q.title_slug.as_str())
+                .collect::<Vec<_>>(),
+            ["9", "2", "1"]
+        );
+
+        for invalid in [
+            shared_list_test_page(3, &[]),
+            shared_list_test_page(3, &["9"]),
+            shared_list_test_page(3, &["1", "2", "3"]),
+            shared_list_test_page(2, &["1"]),
+        ] {
+            let mut pages = SharedListPages::new(3);
+            pages
+                .append(&shared_list_test_page(3, &["9", "2"]))
+                .unwrap();
+            assert!(pages.append(&invalid).is_err());
+        }
+    }
 
     #[test]
     fn allows_public_https_images_and_blocks_private_or_http() {
