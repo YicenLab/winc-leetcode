@@ -66,34 +66,34 @@
     ],
     "binaries": {
       "macos-arm64": {
-        "url": "https://github.com/YicenLab/winc-leetcode/releases/download/v0.1.0/leetcode-macos-arm64.zip",
-        "sha256": "4b6fe6cc382454127aa5d6f2aaf1b198b156394990840e09e8535e2c53977387",
-        "size": 2601067
+        "url": "https://github.com/YicenLab/winc-leetcode/releases/download/v0.1.1/leetcode-macos-arm64.zip",
+        "sha256": "a61edb85de83e9e0179b993a53aecddf9ca3fa8e2024e92efb116b5c07fb7ddd",
+        "size": 2619739
       },
       "macos-x64": {
-        "url": "https://github.com/YicenLab/winc-leetcode/releases/download/v0.1.0/leetcode-macos-x64.zip",
-        "sha256": "a18508b6f03f3f366a073059c6266a67a53716105b2bbd465a4d9f09e564c4ee",
-        "size": 2779452
+        "url": "https://github.com/YicenLab/winc-leetcode/releases/download/v0.1.1/leetcode-macos-x64.zip",
+        "sha256": "77d07a8e7f1d207dfdaccc27e185f822ba086b24647e75fff097a25eb294f22d",
+        "size": 2801635
       },
       "linux-arm64": {
-        "url": "https://github.com/YicenLab/winc-leetcode/releases/download/v0.1.0/leetcode-linux-arm64.zip",
-        "sha256": "1bd328e150c1a811e84f388fab7018ef767083f8200c04457ad72df35b55fb3c",
-        "size": 2764693
+        "url": "https://github.com/YicenLab/winc-leetcode/releases/download/v0.1.1/leetcode-linux-arm64.zip",
+        "sha256": "58c39a1fb1e0721849d4775df90b767106d0aa5ae3279158cf4dd1d14c75732f",
+        "size": 2786940
       },
       "linux-x64": {
-        "url": "https://github.com/YicenLab/winc-leetcode/releases/download/v0.1.0/leetcode-linux-x64.zip",
-        "sha256": "c4f7930dd57ca38f470aab7b974007d8c7b63e39555dda6f79d7226097551fb3",
-        "size": 2917497
+        "url": "https://github.com/YicenLab/winc-leetcode/releases/download/v0.1.1/leetcode-linux-x64.zip",
+        "sha256": "2f1b1aaa3c9795407f741ad2907a6dfb805cecb2998a4f54c0066254ab2fb2de",
+        "size": 2941444
       },
       "windows-arm64": {
-        "url": "https://github.com/YicenLab/winc-leetcode/releases/download/v0.1.0/leetcode-windows-arm64.zip",
-        "sha256": "5fbd151425e3f74ff6d5e5863cac4c8874620639b976fc6e05d5d82b8ef1440e",
-        "size": 2914638
+        "url": "https://github.com/YicenLab/winc-leetcode/releases/download/v0.1.1/leetcode-windows-arm64.zip",
+        "sha256": "3e83db7064b3e24dd59a24dd0a08369324dc3566cc95ad56df17165f70608f37",
+        "size": 2936447
       },
       "windows-x64": {
-        "url": "https://github.com/YicenLab/winc-leetcode/releases/download/v0.1.0/leetcode-windows-x64.zip",
-        "sha256": "fb156718264a78ef0a5e17b5a3e569710f196cbaf91d00728ccdd85f3678b5d7",
-        "size": 3101370
+        "url": "https://github.com/YicenLab/winc-leetcode/releases/download/v0.1.1/leetcode-windows-x64.zip",
+        "sha256": "5a04f5982bece7a4a64d968063cb423bf97f72324b893b79bc8fb2c09a79cf8b",
+        "size": 3125796
       }
     }
   },
