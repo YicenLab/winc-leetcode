@@ -728,6 +728,8 @@ pub struct LcFileMeta {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UserPreferencesCache {
     pub endpoint_override: Option<Endpoint>,
+    #[serde(default)]
+    pub default_dir_confirmed: bool,
     pub recent_slugs: Vec<String>,
     pub favorites: Vec<String>,
     pub custom_testcases: HashMap<String, String>,

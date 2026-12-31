@@ -14,9 +14,11 @@ if (-not $Cargo) {
 
 Write-Host "[1/4] Running unit tests..." -ForegroundColor Cyan
 cargo test
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "[2/4] Building release binary..." -ForegroundColor Cyan
 cargo build --release
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $PluginDir = Join-Path $ProjectDir "plugins\leetcode"
 $BinDir = Join-Path $PluginDir ".winc-bin"

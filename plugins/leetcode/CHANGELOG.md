@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.2 - 2026-12-31
+
+- **Site-Isolated Manual Cookies**: Split the manual Cookie setting into separate `cookieCn` (`leetcode.cn`) and `cookieCom` (`leetcode.com`) secrets so switching endpoints never sends one site's session cookie to the other.
+- **Cross-Problem Judge Error Visibility**: If judging or testing a problem from the editor fails while loading its details (when another problem is shown in the panel), the failure is now surfaced directly in the visible panel instead of leaving the previous problem's `Accepted` result on screen.
+- **First-Time Solutions Directory Guidance**: Shortened the `workspaceFolder` placeholder to `~/.winc-leetcode`, recognized existing LeetCode workspaces by folder name, `.winc-lc/`, or root `@lc` files, and added a one-time picker on first **Code Now** inside ordinary workspaces (`~/.winc-leetcode`, mark current workspace with `.winc-lc/`, or configure custom folder) to support multiple independent LeetCode repos without polluting business projects.
+- **Pick One & One-Click Failed Testcase**: Added **Pick One** (`随机一题`) with Unsolved / Easy / Medium / Hard / Any filters, contextual `Back #<id>` / `Another` navigation controls when the panel diverges from the active editor, and a 1-click **Use Case** (`设为测试`) button on failing judge inputs to copy `last_testcase` straight into the Testcase tab.
+- **Solution Reading & Image Rendering Upgrade**: Pinned problem tabs and solution toolbars above the scrolling area, grouped multi-language solution code fences into interactive language tabs, turned LeetCode `<![fig1](...),...>` galleries into in-place prev/next image carousels, replaced embedded video placeholders with a clean bilingual notice, and allowed DNS-resolved `198.18.0.0/15` TUN Fake-IP proxy addresses for real HTTPS image hostnames (while keeping literal IP URLs and private/loopback/link-local ranges blocked).
+
 ## 0.1.1 - 2026-12-30
 
 - **Lazy Activation & Non-Intrusive Workspace**: Initialization no longer creates workspace files or sends network requests until a plugin page or command is used. Default solutions directory is now `~/.winc-leetcode` with internal helper directory `.winc-lc/{lsp, data}`, and LSP configs (`pyrightconfig.json`, `ruff.toml`, `.clangd`, etc.) are never injected into unrelated external projects (e.g., projects with `pyproject.toml`, `Cargo.toml`, `CMakeLists.txt`, or `package.json`).

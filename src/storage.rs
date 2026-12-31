@@ -69,12 +69,72 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     }
 }
 
+/// Returns true if `ws_path` is already recognized as a dedicated LeetCode workspace:
+/// named `.winc-leetcode`/`winc-leetcode`/`.leetcode`/`leetcode`, marked with `.winc-lc/`,
+/// or containing an `@lc` solution file directly in its root directory.
+pub fn is_recognized_leetcode_workspace(ws_path: &Path) -> bool {
+    if !ws_path.is_dir() {
+        return false;
+    }
+    let named_lc = ws_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| {
+            n.eq_ignore_ascii_case(".winc-leetcode")
+                || n.eq_ignore_ascii_case("winc-leetcode")
+                || n.eq_ignore_ascii_case(".leetcode")
+                || n.eq_ignore_ascii_case("leetcode")
+        })
+        .unwrap_or(false);
+    if named_lc || ws_path.join(".winc-lc").is_dir() {
+        return true;
+    }
+    // Shallow, read-only root scan (capped at 64 files) for existing `@lc` headers.
+    let Ok(entries) = fs::read_dir(ws_path) else {
+        return false;
+    };
+    let mut checked = 0usize;
+    for entry in entries.flatten() {
+        if checked >= 64 {
+            break;
+        }
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        checked += 1;
+        if has_lc_header_prefix(&p) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_lc_header_prefix(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 512];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&buf[..n]);
+    head.contains("@lc app=")
+}
+
+/// Marks a user-chosen workspace directory with `.winc-lc/` so it is automatically recognized
+/// as an independent LeetCode solutions folder without locking the global `workspaceFolder`.
+pub fn mark_workspace_as_leetcode_dir(ws_path: &Path) -> Result<()> {
+    fs::create_dir_all(ws_path.join(".winc-lc"))?;
+    Ok(())
+}
+
 /// Resolves the solutions directory path without creating it on disk.
 ///
 /// Priority:
 /// 1. Explicit `workspaceFolder` setting (`configured`) when non-empty.
-/// 2. Current workspace root when it is already a dedicated LeetCode folder (named
-///    `.winc-leetcode`, `winc-leetcode`, `.leetcode`, `leetcode`, or containing `.winc-lc/`).
+/// 2. Current workspace root when recognized as a dedicated LeetCode workspace.
 /// 3. `~/.winc-leetcode` by default so ordinary project workspaces are never polluted.
 pub fn resolve_solutions_dir_path(workspace_path: Option<&str>, configured: &str) -> PathBuf {
     if !configured.trim().is_empty() {
@@ -83,18 +143,7 @@ pub fn resolve_solutions_dir_path(workspace_path: Option<&str>, configured: &str
     if let Some(ws) = workspace_path {
         if !ws.trim().is_empty() {
             let ws_path = PathBuf::from(ws);
-            let already_lc_dir = ws_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| {
-                    n.eq_ignore_ascii_case(".winc-leetcode")
-                        || n.eq_ignore_ascii_case("winc-leetcode")
-                        || n.eq_ignore_ascii_case(".leetcode")
-                        || n.eq_ignore_ascii_case("leetcode")
-                })
-                .unwrap_or(false)
-                || ws_path.join(".winc-lc").is_dir();
-            if already_lc_dir {
+            if is_recognized_leetcode_workspace(&ws_path) {
                 return ws_path;
             }
         }
@@ -272,9 +321,24 @@ mod tests {
 
         // Workspace already named .winc-leetcode or .leetcode uses itself directly
         let named = dir.join(".winc-leetcode");
+        fs::create_dir_all(&named).unwrap();
         assert_eq!(
             resolve_solutions_dir_path(Some(named.to_str().unwrap()), ""),
             named
+        );
+
+        // Workspace with an existing `@lc` solution file in root is recognized automatically
+        let with_lc_file = dir.join("my_custom_algo");
+        fs::create_dir_all(&with_lc_file).unwrap();
+        fs::write(
+            with_lc_file.join("1.two-sum.cpp"),
+            "/* @lc app=leetcode.cn id=1 lang=cpp */\n",
+        )
+        .unwrap();
+        assert!(is_recognized_leetcode_workspace(&with_lc_file));
+        assert_eq!(
+            resolve_solutions_dir_path(Some(with_lc_file.to_str().unwrap()), ""),
+            with_lc_file
         );
 
         let _ = fs::remove_dir_all(&dir);

@@ -1,6 +1,6 @@
 [package]
 name = "winc-leetcode"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Unofficial LeetCode (leetcode.cn & leetcode.com) code plugin backend for Winc editor"
 license = "MIT"

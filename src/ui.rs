@@ -1,7 +1,10 @@
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::html2md::{html_to_markdown, normalize_solution_markdown, rewrite_markdown_images};
+use crate::html2md::{
+    html_to_markdown, parse_solution_segments, rewrite_markdown_images, solution_lang_matches,
+    SolutionSegment,
+};
 use crate::models::{
     DailyChallenge, Difficulty, DifficultyCounts, Endpoint, JudgeResult, ProblemDetail,
     ProblemStatus, ProblemSummary, SavedPlanEntry, SolutionArticle, SolutionSummary,
@@ -892,13 +895,31 @@ fn build_browse_tree_items(
 ) -> Vec<Value> {
     let mut roots: Vec<Value> = Vec::new();
 
-    // ---- Layer 1: Daily & Curated Plans ----
+    // ---- Layer 1: Daily, Pick One & Curated Plans ----
     // 1. Daily Challenge (direct single-row entry)
     if let Some(daily) = ctx.daily {
         roots.push(daily_tree_item(daily, cn));
     }
 
-    // 2. Curated Study Plans (Hot 100 / Top Interview 150 + inline Manage Plans action)
+    // 2. Pick One (random problem selector with difficulty / unsolved filter)
+    roots.push(tree_item(
+        "action:random",
+        if cn { "随机一题" } else { "Pick One" },
+        Some(if cn { "按条件抽题" } else { "random" }),
+        Some("winc:run"),
+        None,
+        None,
+        Some(if cn {
+            "随机抽取一道题目（支持按未做题 / 难度筛选）"
+        } else {
+            "Pick a random problem (filter by unsolved or difficulty)"
+        }),
+        None,
+        None,
+        None,
+    ));
+
+    // 3. Curated Study Plans (Hot 100 / Top Interview 150 + inline Manage Plans action)
     roots.push(build_study_plans_section(ctx, cn));
 
     // ---- Layer 2: Full Catalog (All -> Difficulty -> Tags) ----
@@ -1907,6 +1928,11 @@ pub struct ProblemPanelCtx<'a> {
     pub sol_search_query: &'a str,
     pub active_solution: Option<&'a SolutionArticle>,
     pub loading_solution_article: bool,
+    pub sol_code_tabs: &'a HashMap<usize, usize>,
+    pub sol_code_lang: Option<&'a str>,
+    pub sol_carousel_idx: &'a HashMap<usize, usize>,
+    pub is_random_picked: bool,
+    pub active_editor_problem_id: Option<&'a str>,
     pub image_keys: &'a HashMap<String, String>,
     pub copied_tag: Option<&'a str>,
 }
@@ -1930,8 +1956,19 @@ pub fn build_problem_panel_nodes(ctx: &ProblemPanelCtx<'_>) -> Vec<Value> {
     }
 
     if let Some(err) = ctx.detail_error {
+        let is_judge_err = if cn {
+            err.contains("判题") || err.contains("提交")
+        } else {
+            err.contains("Judge") || err.contains("judg")
+        };
         return vec![
-            node_heading(if cn { "加载题目失败" } else { "Failed to Load Problem" }),
+            node_heading(if is_judge_err {
+                if cn { "判题失败" } else { "Judge Failed" }
+            } else if cn {
+                "加载题目失败"
+            } else {
+                "Failed to Load Problem"
+            }),
             node_text_tone(err, "error"),
             node_row(
                 6,
@@ -1941,6 +1978,15 @@ pub fn build_problem_panel_nodes(ctx: &ProblemPanelCtx<'_>) -> Vec<Value> {
                         if cn { "每日一题" } else { "Daily" },
                         true,
                         Some("winc:clock"),
+                        false,
+                        None,
+                        false,
+                    ),
+                    node_button(
+                        "btn_random",
+                        if cn { "随机一题" } else { "Pick One" },
+                        false,
+                        Some("winc:run"),
                         false,
                         None,
                         false,
@@ -1985,6 +2031,15 @@ pub fn build_problem_panel_nodes(ctx: &ProblemPanelCtx<'_>) -> Vec<Value> {
                         Some("winc:clock"),
                         false,
                         Some(if cn { "打开今日每日一题" } else { "Open today's daily challenge" }),
+                        false,
+                    ),
+                    node_button(
+                        "btn_random",
+                        if cn { "随机一题" } else { "Pick One" },
+                        false,
+                        Some("winc:run"),
+                        false,
+                        Some(if cn { "随机抽取一道题目" } else { "Pick a random problem" }),
                         false,
                     ),
                     node_button(
@@ -2048,6 +2103,46 @@ pub fn build_problem_panel_nodes(ctx: &ProblemPanelCtx<'_>) -> Vec<Value> {
     };
 
     let mut nodes: Vec<Value> = Vec::new();
+
+    // Contextual sync bar: shown only when panel diverges from the active editor problem or just arrived from Pick One
+    if ctx.active_editor_problem_id.is_some() || ctx.is_random_picked {
+        let mut nav_btns: Vec<Value> = Vec::new();
+        if let Some(fid) = ctx.active_editor_problem_id {
+            nav_btns.push(node_button(
+                "btn_back_to_editor",
+                &if cn {
+                    format!("回到 #{fid}")
+                } else {
+                    format!("Back #{fid}")
+                },
+                false,
+                Some("winc:file-code"),
+                false,
+                Some(&if cn {
+                    format!("回到当前编辑器打开的题目 #{fid}")
+                } else {
+                    format!("Return to active editor problem #{fid}")
+                }),
+                false,
+            ));
+        }
+        if ctx.is_random_picked {
+            nav_btns.push(node_button(
+                "btn_random_again",
+                if cn { "换一题" } else { "Another" },
+                false,
+                Some("winc:refresh"),
+                false,
+                Some(if cn {
+                    "按当前筛选条件再随机抽取一题"
+                } else {
+                    "Pick another random problem with the same filter"
+                }),
+                false,
+            ));
+        }
+        nodes.push(node_row(6, nav_btns));
+    }
 
     // Fixed Header
     let main_title = format!("#{} {}", detail.frontend_id, detail.display_title_for(cn));
@@ -2171,88 +2266,7 @@ pub fn build_problem_panel_nodes(ctx: &ProblemPanelCtx<'_>) -> Vec<Value> {
 
     nodes.push(node_separator());
 
-    // Tab 0: Description
-    let md_raw = html_to_markdown(detail.display_html_for(cn));
-    let md_body = rewrite_markdown_images(&md_raw, ctx.image_keys);
-    let desc_tab = if md_body.is_empty() {
-        node_column(
-            None,
-            6,
-            false,
-            false,
-            vec![
-                node_text_tone(
-                    if cn {
-                        "该题暂无可用题面（可能为会员专享题）。"
-                    } else {
-                        "Problem description unavailable (may require Premium)."
-                    },
-                    "warning",
-                ),
-                node_link(if cn { "网页查看" } else { "Open on Web" }, &detail.web_url()),
-            ],
-        )
-    } else {
-        node_column(None, 6, false, false, vec![node_markdown(&md_body)])
-    };
-
-    // Tab 1: Community Solutions (题解)
-    let solutions_tab = build_solutions_tab(ctx, detail, cn);
-
-    // Tab 2: Testcase
-    let testcase_tab = node_column(
-        None,
-        8,
-        false,
-        false,
-        vec![
-            node_text(
-                if cn {
-                    "每行一个参数（同力扣网页格式）："
-                } else {
-                    "One parameter per line:"
-                },
-                true,
-            ),
-            node_input(
-                "testcase_input",
-                ctx.testcase_text,
-                if cn { "输入测试样例..." } else { "Enter custom test cases..." },
-                None,
-                true,
-            ),
-            node_row(
-                6,
-                vec![
-                    node_button(
-                        "btn_run_test_custom",
-                        if cn { "运行用例" } else { "Run Test" },
-                        true,
-                        Some("winc:run"),
-                        false,
-                        None,
-                        ctx.judging,
-                    ),
-                    node_button(
-                        "btn_reset_testcase",
-                        if cn { "恢复默认" } else { "Reset" },
-                        false,
-                        Some("winc:refresh"),
-                        false,
-                        None,
-                        false,
-                    ),
-                ],
-            ),
-        ],
-    );
-
-    // Tab 3: Judge Result
-    let result_tab = build_result_tab(ctx, cn);
-
-    // Tab 4: Hints & Metadata
-    let hints_tab = build_hints_tab(detail, cn);
-
+    let active_tab = ctx.active_tab.min(4);
     let tab_titles = if cn {
         vec![
             "题目描述".into(),
@@ -2271,60 +2285,137 @@ pub fn build_problem_panel_nodes(ctx: &ProblemPanelCtx<'_>) -> Vec<Value> {
         ]
     };
 
-    let scroll_area = node_column(
-        Some("problem_scroll"),
-        8,
-        true,
+    // Pin the main tab bar (plus the Solutions toolbar/search bar when on Tab 1) above the
+    // scrolling region so switching tabs or returning/copying a solution link stays always reachable.
+    let empty_tab_head = || node_column(None, 0, false, false, Vec::new());
+    let sol_sticky_head = if active_tab == 1 {
+        build_solutions_sticky_header(ctx, detail, cn)
+    } else {
+        empty_tab_head()
+    };
+    nodes.push(node_tabs(
+        "problem_tabs",
+        tab_titles,
+        Some(active_tab),
         false,
-        vec![node_tabs(
-            "problem_tabs",
-            tab_titles,
-            Some(ctx.active_tab.min(4)),
-            false,
-            vec![desc_tab, solutions_tab, testcase_tab, result_tab, hints_tab],
-        )],
-    );
-    nodes.push(scroll_area);
+        vec![
+            empty_tab_head(),
+            sol_sticky_head,
+            empty_tab_head(),
+            empty_tab_head(),
+            empty_tab_head(),
+        ],
+    ));
+
+    // Only the active tab's body scrolls (`grow: true`) with a per-view ID so switching
+    // problems/tabs or opening a solution resets scroll cleanly without jumping on link copy.
+    let (scroll_id, body_children) = match active_tab {
+        0 => {
+            let md_raw = html_to_markdown(detail.display_html_for(cn));
+            let md_body = rewrite_markdown_images(&md_raw, ctx.image_keys);
+            let children = if md_body.is_empty() {
+                vec![
+                    node_text_tone(
+                        if cn {
+                            "该题暂无可用题面（可能为会员专享题）。"
+                        } else {
+                            "Problem description unavailable (may require Premium)."
+                        },
+                        "warning",
+                    ),
+                    node_link(if cn { "网页查看" } else { "Open on Web" }, &detail.web_url()),
+                ]
+            } else {
+                vec![node_markdown(&md_body)]
+            };
+            (format!("problem_scroll:{}:desc", detail.title_slug), children)
+        }
+        1 => {
+            let id = if let Some(art) = ctx.active_solution {
+                format!("problem_scroll:{}:sol:{}", detail.title_slug, art.slug)
+            } else {
+                format!("problem_scroll:{}:sol_list", detail.title_slug)
+            };
+            (id, build_solutions_body(ctx, detail, cn))
+        }
+        2 => (
+            format!("problem_scroll:{}:tc", detail.title_slug),
+            vec![
+                node_text(
+                    if cn {
+                        "每行一个参数（同力扣网页格式）："
+                    } else {
+                        "One parameter per line:"
+                    },
+                    true,
+                ),
+                node_input(
+                    "testcase_input",
+                    ctx.testcase_text,
+                    if cn { "输入测试样例..." } else { "Enter custom test cases..." },
+                    None,
+                    true,
+                ),
+                node_row(
+                    6,
+                    vec![
+                        node_button(
+                            "btn_run_test_custom",
+                            if cn { "运行用例" } else { "Run Test" },
+                            true,
+                            Some("winc:run"),
+                            false,
+                            None,
+                            ctx.judging,
+                        ),
+                        node_button(
+                            "btn_reset_testcase",
+                            if cn { "恢复默认" } else { "Reset" },
+                            false,
+                            Some("winc:refresh"),
+                            false,
+                            None,
+                            false,
+                        ),
+                    ],
+                ),
+            ],
+        ),
+        3 => (
+            format!("problem_scroll:{}:res", detail.title_slug),
+            vec![build_result_tab(ctx, cn)],
+        ),
+        _ => (
+            format!("problem_scroll:{}:hints", detail.title_slug),
+            vec![build_hints_tab(detail, cn)],
+        ),
+    };
+
+    nodes.push(node_column(Some(&scroll_id), 8, true, false, body_children));
 
     nodes
 }
 
-fn build_solutions_tab(ctx: &ProblemPanelCtx<'_>, detail: &ProblemDetail, cn: bool) -> Value {
-    let mut children: Vec<Value> = Vec::new();
+fn build_solutions_sticky_header(
+    ctx: &ProblemPanelCtx<'_>,
+    detail: &ProblemDetail,
+    cn: bool,
+) -> Value {
     let web_solutions_url = format!(
         "{}/problems/{}/solutions/",
         detail.endpoint.base_url(),
         detail.title_slug
     );
 
-    // Article reader view
     if ctx.loading_solution_article {
-        children.push(node_row(
+        return node_column(
+            None,
             6,
-            vec![node_button(
-                "btn_sol_back",
-                if cn { "返回列表" } else { "Back" },
-                false,
-                None,
-                false,
-                None,
-                false,
-            )],
-        ));
-        children.push(node_text(
-            if cn { "正在加载题解正文..." } else { "Loading solution article..." },
-            true,
-        ));
-        children.push(json!({ "type": "progress", "value": 0.6, "tone": "info" }));
-        return node_column(None, 8, false, false, children);
-    }
-
-    if let Some(art) = ctx.active_solution {
-        let is_copied = ctx.copied_tag == Some("active_sol");
-        children.push(node_row(
-            6,
-            vec![
-                node_button(
+            false,
+            false,
+            vec![node_row(
+                6,
+                vec![node_button(
                     "btn_sol_back",
                     if cn { "返回列表" } else { "Back" },
                     false,
@@ -2332,50 +2423,52 @@ fn build_solutions_tab(ctx: &ProblemPanelCtx<'_>, detail: &ProblemDetail, cn: bo
                     false,
                     None,
                     false,
-                ),
-                node_button(
-                    "btn_copy_active_sol",
-                    if is_copied {
-                        if cn { "已复制" } else { "Copied" }
-                    } else if cn {
-                        "复制链接"
-                    } else {
-                        "Copy Link"
-                    },
-                    false,
-                    Some(if is_copied { "winc:check" } else { "winc:copy" }),
-                    false,
-                    Some(&art.web_url),
-                    false,
-                ),
-                node_link(if cn { "官网查看" } else { "Web" }, &art.web_url),
-            ],
-        ));
-        let prefix = if art.by_leetcode { "🏆 " } else { "" };
-        children.push(node_heading(&format!("{prefix}{}", art.title)));
-        let tags_line = if art.tags.is_empty() {
-            String::new()
-        } else {
-            format!(" · {}", art.tags.join(" / "))
-        };
-        children.push(node_text(
-            &format!("{} · 👍 {}{}", art.author, art.upvotes, tags_line),
-            true,
-        ));
-        children.push(node_separator());
-        let md = rewrite_markdown_images(&normalize_solution_markdown(&art.content), ctx.image_keys);
-        if md.trim().is_empty() {
-            children.push(node_text(
-                if cn { "该题解正文为空，请点击上方链接在官网查看。" } else { "Empty article body." },
-                true,
-            ));
-        } else {
-            children.push(node_markdown(&md));
-        }
-        return node_column(None, 8, false, false, children);
+                )],
+            )],
+        );
     }
 
-    // List view: sort + language filter + refresh + web link
+    if let Some(art) = ctx.active_solution {
+        let is_copied = ctx.copied_tag == Some("active_sol");
+        return node_column(
+            None,
+            6,
+            false,
+            false,
+            vec![node_row(
+                6,
+                vec![
+                    node_button(
+                        "btn_sol_back",
+                        if cn { "返回列表" } else { "Back" },
+                        false,
+                        None,
+                        false,
+                        None,
+                        false,
+                    ),
+                    node_button(
+                        "btn_copy_active_sol",
+                        if is_copied {
+                            if cn { "已复制" } else { "Copied" }
+                        } else if cn {
+                            "复制链接"
+                        } else {
+                            "Copy Link"
+                        },
+                        false,
+                        Some(if is_copied { "winc:check" } else { "winc:copy" }),
+                        false,
+                        Some(&art.web_url),
+                        false,
+                    ),
+                    node_link(if cn { "官网查看" } else { "Web" }, &art.web_url),
+                ],
+            )],
+        );
+    }
+
+    // List view pinned controls: sort + language filter + refresh + web link + search bar
     let sort_opts = if cn {
         vec!["默认推荐".into(), "最多点赞".into(), "最新发布".into()]
     } else {
@@ -2392,25 +2485,6 @@ fn build_solutions_tab(ctx: &ProblemPanelCtx<'_>, detail: &ProblemDetail, cn: bo
         })
         .collect();
 
-    children.push(node_row(
-        6,
-        vec![
-            node_select("sel_sol_sort", sort_opts, ctx.sol_sort_idx, true, None, Some("winc:list")),
-            node_select("sel_sol_lang", lang_opts, ctx.sol_lang_idx, true, None, Some("winc:code")),
-            node_button(
-                "btn_refresh_solutions",
-                if cn { "刷新" } else { "Refresh" },
-                false,
-                Some("winc:refresh"),
-                true,
-                Some(if cn { "重新拉取题解列表" } else { "Refresh solutions" }),
-                ctx.loading_solutions,
-            ),
-            node_link(if cn { "官网题解" } else { "Web" }, &web_solutions_url),
-        ],
-    ));
-
-    // Compact search bar for solutions (author / keyword / approach)
     let sol_searching = !ctx.sol_search_query.trim().is_empty();
     let mut sol_search_row = vec![node_input(
         "sol_search_input",
@@ -2434,7 +2508,182 @@ fn build_solutions_tab(ctx: &ProblemPanelCtx<'_>, detail: &ProblemDetail, cn: bo
             false,
         ));
     }
-    children.push(node_row(4, sol_search_row));
+
+    node_column(
+        None,
+        6,
+        false,
+        false,
+        vec![
+            node_row(
+                6,
+                vec![
+                    node_select("sel_sol_sort", sort_opts, ctx.sol_sort_idx, true, None, Some("winc:list")),
+                    node_select("sel_sol_lang", lang_opts, ctx.sol_lang_idx, true, None, Some("winc:code")),
+                    node_button(
+                        "btn_refresh_solutions",
+                        if cn { "刷新" } else { "Refresh" },
+                        false,
+                        Some("winc:refresh"),
+                        true,
+                        Some(if cn { "重新拉取题解列表" } else { "Refresh solutions" }),
+                        ctx.loading_solutions,
+                    ),
+                    node_link(if cn { "官网题解" } else { "Web" }, &web_solutions_url),
+                ],
+            ),
+            node_row(4, sol_search_row),
+        ],
+    )
+}
+
+fn build_solutions_body(
+    ctx: &ProblemPanelCtx<'_>,
+    detail: &ProblemDetail,
+    cn: bool,
+) -> Vec<Value> {
+    let mut children: Vec<Value> = Vec::new();
+    let web_solutions_url = format!(
+        "{}/problems/{}/solutions/",
+        detail.endpoint.base_url(),
+        detail.title_slug
+    );
+
+    if ctx.loading_solution_article {
+        children.push(node_text(
+            if cn { "正在加载题解正文..." } else { "Loading solution article..." },
+            true,
+        ));
+        children.push(json!({ "type": "progress", "value": 0.6, "tone": "info" }));
+        return children;
+    }
+
+    if let Some(art) = ctx.active_solution {
+        let prefix = if art.by_leetcode { "🏆 " } else { "" };
+        children.push(node_heading(&format!("{prefix}{}", art.title)));
+        let tags_line = if art.tags.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", art.tags.join(" / "))
+        };
+        children.push(node_text(
+            &format!("{} · 👍 {}{}", art.author, art.upvotes, tags_line),
+            true,
+        ));
+        children.push(node_separator());
+
+        let segments = parse_solution_segments(&art.content);
+        if segments.is_empty() {
+            children.push(node_text(
+                if cn {
+                    "该题解正文为空，请点击上方链接在官网查看。"
+                } else {
+                    "Empty article body."
+                },
+                true,
+            ));
+        } else {
+            let preferred_lang = ctx.sol_code_lang.unwrap_or(ctx.selected_lang);
+            let mut code_grp_idx = 0usize;
+            let mut carousel_idx = 0usize;
+            for seg in segments {
+                match seg {
+                    SolutionSegment::Markdown(md) => {
+                        let rewritten = rewrite_markdown_images(&md, ctx.image_keys);
+                        if !rewritten.trim().is_empty() {
+                            children.push(node_markdown(&rewritten));
+                        }
+                    }
+                    SolutionSegment::ImageCarousel(slides) => {
+                        let total = slides.len();
+                        let cur = ctx
+                            .sol_carousel_idx
+                            .get(&carousel_idx)
+                            .copied()
+                            .unwrap_or(0)
+                            .min(total.saturating_sub(1));
+                        let slide = &slides[cur];
+                        let img_md = rewrite_markdown_images(
+                            &format!("![{}]({})", slide.alt, slide.url),
+                            ctx.image_keys,
+                        );
+                        let controls = node_row(
+                            6,
+                            vec![
+                                node_button(
+                                    &format!("btn_slide_prev:{carousel_idx}"),
+                                    if cn { "← 上一张" } else { "← Prev" },
+                                    false,
+                                    None,
+                                    true,
+                                    None,
+                                    cur == 0,
+                                ),
+                                node_text(&format!("{} / {}", cur + 1, total), true),
+                                node_button(
+                                    &format!("btn_slide_next:{carousel_idx}"),
+                                    if cn { "下一张 →" } else { "Next →" },
+                                    false,
+                                    None,
+                                    true,
+                                    None,
+                                    cur + 1 >= total,
+                                ),
+                            ],
+                        );
+                        children.push(node_column(
+                            None,
+                            6,
+                            false,
+                            true,
+                            vec![node_markdown(&img_md), controls],
+                        ));
+                        carousel_idx += 1;
+                    }
+                    SolutionSegment::VideoNote => {
+                        children.push(node_text(
+                            if cn {
+                                "🎬 视频暂不支持在编辑器内播放，可点击上方「官网查看」。"
+                            } else {
+                                "🎬 Video playback is not supported in the editor; use Web above to watch."
+                            },
+                            true,
+                        ));
+                    }
+                    SolutionSegment::CodeTabs(tabs) => {
+                        let selected = ctx
+                            .sol_code_tabs
+                            .get(&code_grp_idx)
+                            .copied()
+                            .filter(|&i| i < tabs.len())
+                            .or_else(|| {
+                                tabs.iter().position(|t| {
+                                    solution_lang_matches(&t.lang, preferred_lang)
+                                        || solution_lang_matches(&t.label, preferred_lang)
+                                })
+                            })
+                            .unwrap_or(0);
+                        let titles: Vec<String> = tabs.iter().map(|t| t.label.clone()).collect();
+                        let tab_nodes: Vec<Value> = tabs
+                            .iter()
+                            .map(|t| node_code(&t.lang, &t.code))
+                            .collect();
+                        children.push(node_tabs(
+                            &format!("sol_code_tab:{code_grp_idx}"),
+                            titles,
+                            Some(selected),
+                            false,
+                            tab_nodes,
+                        ));
+                        code_grp_idx += 1;
+                    }
+                }
+            }
+        }
+        return children;
+    }
+
+    let sol_searching = !ctx.sol_search_query.trim().is_empty();
 
     if let Some(err) = ctx.solutions_error {
         children.push(node_text_tone(err, "error"));
@@ -2452,7 +2701,7 @@ fn build_solutions_tab(ctx: &ProblemPanelCtx<'_>, detail: &ProblemDetail, cn: bo
             true,
         ));
         children.push(json!({ "type": "progress", "value": 0.5, "tone": "info" }));
-        return node_column(None, 8, false, false, children);
+        return children;
     }
 
     if ctx.solutions.is_empty() {
@@ -2470,7 +2719,7 @@ fn build_solutions_tab(ctx: &ProblemPanelCtx<'_>, detail: &ProblemDetail, cn: bo
             },
             true,
         ));
-        return node_column(None, 8, false, false, children);
+        return children;
     }
 
     let shown = ctx.solutions.len().min(MAX_LOADED_SOLUTIONS);
@@ -2611,7 +2860,7 @@ fn build_solutions_tab(ctx: &ProblemPanelCtx<'_>, detail: &ProblemDetail, cn: bo
         ));
     }
 
-    node_column(None, 8, false, false, children)
+    children
 }
 
 fn build_result_tab(ctx: &ProblemPanelCtx<'_>, cn: bool) -> Value {
@@ -2697,7 +2946,26 @@ fn build_result_tab(ctx: &ProblemPanelCtx<'_>, cn: bool) -> Value {
         }
 
         if let Some(input) = res.last_testcase.as_deref().or(res.input_formatted.as_deref()) {
-            children.push(node_text(if cn { "测试输入 (Input):" } else { "Input:" }, false));
+            let mut input_header = vec![node_text(
+                if cn { "测试输入 (Input):" } else { "Input:" },
+                false,
+            )];
+            if !accepted && !input.trim().is_empty() {
+                input_header.push(node_button(
+                    "btn_use_failed_testcase",
+                    if cn { "设为测试" } else { "Use Case" },
+                    false,
+                    Some("winc:test"),
+                    false,
+                    Some(if cn {
+                        "填入「测试用例」并切换过去方便直接调试"
+                    } else {
+                        "Load this failing input into the Testcase tab"
+                    }),
+                    false,
+                ));
+            }
+            children.push(node_row(6, input_header));
             children.push(node_code("text", input));
         }
 

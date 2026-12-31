@@ -5,7 +5,7 @@
   "id": "yicenlab.leetcode",
   "name": "%plugin.name%",
   "description": "%plugin.description%",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "winc": ">=0.4.0",
   "license": "MIT",
   "categories": [
@@ -296,9 +296,21 @@
         }
       },
       {
-        "key": "cookie",
-        "title": "%setting.cookie.title%",
-        "description": "%setting.cookie.description%",
+        "key": "cookieCn",
+        "title": "%setting.cookieCn.title%",
+        "description": "%setting.cookieCn.description%",
+        "type": "secret",
+        "placeholder": "%setting.cookie.placeholder%",
+        "when": {
+          "settings": {
+            "loginMethod": "cookie"
+          }
+        }
+      },
+      {
+        "key": "cookieCom",
+        "title": "%setting.cookieCom.title%",
+        "description": "%setting.cookieCom.description%",
         "type": "secret",
         "placeholder": "%setting.cookie.placeholder%",
         "when": {

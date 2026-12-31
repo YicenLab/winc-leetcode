@@ -14,6 +14,7 @@ use crate::codegen::{
 };
 use crate::html2md::{
     encode_base64, extract_remote_image_urls, html_to_markdown, normalize_solution_markdown,
+    parse_solution_segments, SolutionSegment,
 };
 use crate::leetcode::{is_safe_remote_image_url, now_epoch_secs, LeetCodeApi};
 use crate::models::{
@@ -25,8 +26,9 @@ use crate::models::{
 };
 use crate::protocol::{IncomingMessage, WincClient};
 use crate::storage::{
-    default_solutions_dir, load_catalog, load_preferences, load_sessions,
-    resolve_solutions_dir_path, save_catalog, save_preferences, save_sessions,
+    default_solutions_dir, is_recognized_leetcode_workspace, load_catalog, load_preferences,
+    load_sessions, mark_workspace_as_leetcode_dir, resolve_solutions_dir_path, save_catalog,
+    save_preferences, save_sessions,
 };
 use crate::ui::{
     build_explorer_nodes, build_problem_panel_nodes, sort_problems_naturally, ExplorerRenderCtx,
@@ -226,6 +228,22 @@ enum InternalEvent {
     ClearCopiedTag {
         seq: u64,
     },
+    WorkspaceChoiceMade {
+        detail: ProblemDetail,
+        workspace_path: std::path::PathBuf,
+        choice: usize,
+    },
+    RandomPickChosen {
+        endpoint: Endpoint,
+        choice: usize,
+    },
+    RandomProblemLoaded {
+        endpoint: Endpoint,
+        gen: u64,
+        difficulty: Option<Difficulty>,
+        unsolved_only: bool,
+        result: Result<String, String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -343,6 +361,13 @@ pub struct App {
     active_solution: Option<SolutionArticle>,
     loading_solution_article: bool,
     solution_article_cache: HashMap<(Endpoint, String), SolutionArticle>,
+    sol_code_tabs: HashMap<usize, usize>,
+    sol_code_lang: Option<String>,
+    sol_carousel_idx: HashMap<usize, usize>,
+    pending_random_slug: Option<String>,
+    active_random_slug: Option<String>,
+    last_random_filter: (Option<Difficulty>, bool),
+    pending_open_problem: Option<(Endpoint, String)>,
 
     // Native Winc image store cache (remote URL -> winc-image key)
     image_keys: HashMap<String, String>,
@@ -447,6 +472,13 @@ impl App {
             active_solution: None,
             loading_solution_article: false,
             solution_article_cache: HashMap::new(),
+            sol_code_tabs: HashMap::new(),
+            sol_code_lang: None,
+            sol_carousel_idx: HashMap::new(),
+            pending_random_slug: None,
+            active_random_slug: None,
+            last_random_filter: (None, true),
+            pending_open_problem: None,
             image_keys: HashMap::new(),
             loading_images: HashSet::new(),
             next_image_seq: 0,
@@ -615,11 +647,16 @@ impl App {
                     self.tracked_docs.remove(&doc_id);
                     if self.active_doc_id == Some(doc_id) {
                         self.active_doc_id = None;
+                        if self.open_pages.contains(PAGE_PROBLEM) {
+                            self.render_problem_panel();
+                        }
                     }
                 }
             }
             "winc/activeEditorChanged" => {
+                self.pending_open_problem = None;
                 self.active_doc_id = params.get("document").and_then(|v| v.as_i64());
+                let mut triggered_load = false;
                 if let Some(doc_id) = self.active_doc_id {
                     if self.open_pages.contains(PAGE_PROBLEM) {
                         if let Some(meta) = self
@@ -639,10 +676,14 @@ impl App {
                                     .unwrap_or(false);
                                 if !already_shown {
                                     self.load_problem_from_meta(meta, None);
+                                    triggered_load = true;
                                 }
                             }
                         }
                     }
+                }
+                if !triggered_load && self.open_pages.contains(PAGE_PROBLEM) {
+                    self.render_problem_panel();
                 }
             }
             "winc/exit" => return true,
@@ -750,6 +791,12 @@ impl App {
         self.sol_search_query.clear();
         self.sol_search_seq += 1;
         self.active_solution = None;
+        self.sol_code_tabs.clear();
+        self.sol_code_lang = None;
+        self.sol_carousel_idx.clear();
+        self.pending_random_slug = None;
+        self.active_random_slug = None;
+        self.pending_open_problem = None;
         self.judging = false;
         self.judge_seq += 1;
         self.judge_status_text = None;
@@ -762,6 +809,9 @@ impl App {
         self.reset_endpoint_state();
         self.render_all_open_pages();
         if self.plugin_activated || !self.open_pages.is_empty() {
+            if self.settings.login_method == "cookie" && self.current_session().is_none() {
+                self.spawn_secret_cookie_check(false);
+            }
             self.ensure_explorer_loaded();
             self.render_all_open_pages();
         }
@@ -858,6 +908,8 @@ impl App {
                     }
                 } else if let Some((st, page)) = extract_status_bucket(item_id) {
                     self.ensure_status_bucket_loaded(st, page);
+                } else if item_id == "action:random" {
+                    self.prompt_random_pick();
                 } else if item_id == "action:manage_plans" {
                     self.prompt_manage_plans();
                 } else if let Some(plan_slug) = item_id.strip_prefix("plan:") {
@@ -892,6 +944,20 @@ impl App {
         if let Some(idx_str) = id.strip_prefix("sol_card:") {
             if let Ok(idx) = idx_str.parse::<usize>() {
                 self.open_solution_at_index(idx);
+            }
+            return;
+        }
+
+        // Stepping backward/forward through an in-place solution image carousel
+        if let Some(idx_str) = id.strip_prefix("btn_slide_prev:") {
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                self.step_solution_carousel(idx, -1);
+            }
+            return;
+        }
+        if let Some(idx_str) = id.strip_prefix("btn_slide_next:") {
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                self.step_solution_carousel(idx, 1);
             }
             return;
         }
@@ -934,6 +1000,7 @@ impl App {
                 self.render_explorer();
             }
             "btn_daily" => self.handle_action("daily"),
+            "btn_random" => self.prompt_random_pick(),
             "btn_clear_search" => {
                 self.search_query.clear();
                 self.remote_search_results = None;
@@ -948,12 +1015,44 @@ impl App {
             }
             "btn_quick_search" => self.prompt_quick_search(),
             "btn_load_from_editor" => self.handle_action("preview"),
+            "btn_random_again" => {
+                let (diff, unsolved_only) = self.last_random_filter;
+                self.spawn_pick_random_problem(diff, unsolved_only);
+            }
+            "btn_back_to_editor" => {
+                if let Some(meta) = self.active_editor_same_site_meta() {
+                    self.load_problem_from_meta(meta, None);
+                } else {
+                    self.handle_action("preview");
+                }
+            }
             "btn_code_now" => {
                 if let Some(detail) = self.current_detail.clone() {
-                    self.generate_and_open_solution(&detail);
+                    self.start_coding_solution(detail);
                 }
             }
             "btn_run_test" => self.handle_action("test"),
+            "btn_use_failed_testcase" => {
+                if let Some(key) = self.active_problem_key() {
+                    let failed_input = self.judge_results.get(&key).and_then(|res| {
+                        res.last_testcase
+                            .as_deref()
+                            .or(res.input_formatted.as_deref())
+                            .map(|s| s.to_string())
+                    });
+                    if let Some(tc) = failed_input.filter(|s| !s.trim().is_empty()) {
+                        self.testcase_text = tc.clone();
+                        self.prefs.custom_testcases.insert(key.1, tc.clone());
+                        if !cfg!(test) {
+                            let _ = save_preferences(&self.prefs);
+                        }
+                        self.active_problem_tab = 2;
+                        self.render_problem_panel();
+                        self.winc
+                            .set_input(PAGE_PROBLEM, None, "testcase_input", &tc);
+                    }
+                }
+            }
             "btn_run_test_custom" => {
                 let custom = self.testcase_text.clone();
                 if let Some(slug) = self.current_detail.as_ref().map(|d| d.title_slug.clone()) {
@@ -990,6 +1089,9 @@ impl App {
             }
             "btn_refresh_solutions" => {
                 self.active_solution = None;
+                self.sol_code_tabs.clear();
+                self.sol_code_lang = None;
+                self.sol_carousel_idx.clear();
                 self.solutions_for_slug = None;
                 self.spawn_fetch_solutions(false);
             }
@@ -1005,6 +1107,9 @@ impl App {
             }
             "btn_sol_back" => {
                 self.active_solution = None;
+                self.sol_code_tabs.clear();
+                self.sol_code_lang = None;
+                self.sol_carousel_idx.clear();
                 self.loading_solution_article = false;
                 self.render_problem_panel();
             }
@@ -1155,6 +1260,9 @@ impl App {
             if let Some(idx) = params.get("value").and_then(|v| v.as_u64()) {
                 self.sol_sort_idx = idx as usize;
                 self.active_solution = None;
+                self.sol_code_tabs.clear();
+                self.sol_code_lang = None;
+                self.sol_carousel_idx.clear();
                 self.solutions_for_slug = None;
                 self.spawn_fetch_solutions(false);
             }
@@ -1162,12 +1270,17 @@ impl App {
             if let Some(idx) = params.get("value").and_then(|v| v.as_u64()) {
                 self.sol_lang_idx = (idx as usize).min(SOL_LANG_SLUGS.len().saturating_sub(1));
                 self.active_solution = None;
+                self.sol_code_tabs.clear();
+                self.sol_code_lang = None;
+                self.sol_carousel_idx.clear();
                 self.solutions_for_slug = None;
                 self.spawn_fetch_solutions(false);
             }
         } else if id == "problem_tabs" && prop == "selected" {
             if let Some(idx) = params.get("value").and_then(|v| v.as_u64()) {
-                self.active_problem_tab = idx as usize;
+                let new_tab = (idx as usize).min(4);
+                let changed = self.active_problem_tab != new_tab;
+                self.active_problem_tab = new_tab;
                 if self.active_problem_tab == 1 {
                     let need_load = self
                         .current_detail
@@ -1176,7 +1289,27 @@ impl App {
                         .unwrap_or(false);
                     if need_load && !self.loading_solutions {
                         self.spawn_fetch_solutions(false);
+                    } else if changed {
+                        self.render_problem_panel();
                     }
+                } else if changed {
+                    self.render_problem_panel();
+                }
+            }
+        } else if let Some(grp_str) = id.strip_prefix("sol_code_tab:") {
+            if prop == "selected" {
+                if let (Ok(grp_idx), Some(tab_idx)) = (
+                    grp_str.parse::<usize>(),
+                    params.get("value").and_then(|v| v.as_u64()).map(|v| v as usize),
+                ) {
+                    if let Some(art) = &self.active_solution {
+                        if let Some(lang) = solution_code_tab_lang(&art.content, grp_idx, tab_idx) {
+                            self.sol_code_lang = Some(lang);
+                            self.sol_code_tabs.clear();
+                        }
+                    }
+                    self.sol_code_tabs.insert(grp_idx, tab_idx);
+                    self.render_problem_panel();
                 }
             }
         }
@@ -1887,6 +2020,9 @@ impl App {
             self.loading_solutions = true;
             self.loading_more_solutions = false;
             self.active_solution = None;
+            self.sol_code_tabs.clear();
+            self.sol_code_lang = None;
+            self.sol_carousel_idx.clear();
             (0, SOL_PAGE_SIZE)
         };
         self.solutions_error = None;
@@ -1935,6 +2071,9 @@ impl App {
         if let Some(cached) = self.solution_article_cache.get(&cache_key).cloned() {
             let md = normalize_solution_markdown(&cached.content);
             self.active_solution = Some(cached);
+            self.sol_code_tabs.clear();
+            self.sol_code_lang = None;
+            self.sol_carousel_idx.clear();
             self.loading_solution_article = false;
             self.ensure_markdown_images(&md);
             self.render_problem_panel();
@@ -2057,6 +2196,9 @@ impl App {
 
         self.tracked_docs
             .insert(doc_id, TrackedDocument { text, lc_meta });
+        if self.active_doc_id == Some(doc_id) && self.open_pages.contains(PAGE_PROBLEM) {
+            self.render_problem_panel();
+        }
     }
 
     fn handle_document_changed(&mut self, params: &Value) {
@@ -2320,12 +2462,14 @@ impl App {
         self.prefs.recent_slugs.retain(|s| s != slug);
         self.prefs.recent_slugs.insert(0, slug.to_string());
         self.prefs.recent_slugs.truncate(20);
-        let _ = save_preferences(&self.prefs);
+        if !cfg!(test) {
+            let _ = save_preferences(&self.prefs);
+        }
 
         if let Some(cached) = self.detail_cache.get(&(ep, slug.to_string())).cloned() {
             self.activate_problem_detail(cached.clone(), then_judge.is_some());
             if then_code {
-                self.generate_and_open_solution(&cached);
+                self.start_coding_solution(cached.clone());
             } else if open_existing && then_judge.is_none() {
                 self.open_existing_solution_if_present(&cached);
             }
@@ -2369,9 +2513,26 @@ impl App {
             .as_ref()
             .map(|d| d.endpoint != detail.endpoint || d.title_slug != slug)
             .unwrap_or(true);
+        if switched_problem {
+            let from_random = self.pending_random_slug.as_deref() == Some(slug.as_str());
+            self.pending_random_slug = None;
+            self.active_random_slug = if from_random {
+                Some(slug.clone())
+            } else {
+                None
+            };
+            if self.pending_open_problem.as_ref()
+                != Some(&(detail.endpoint, detail.frontend_id.clone()))
+            {
+                self.pending_open_problem = None;
+            }
+        }
         let changed_solutions = self.solutions_for_slug.as_deref() != Some(slug.as_str());
         if switched_problem || changed_solutions {
             self.active_solution = None;
+            self.sol_code_tabs.clear();
+            self.sol_code_lang = None;
+            self.sol_carousel_idx.clear();
             self.loading_solution_article = false;
             self.solutions.clear();
             self.total_solutions = 0;
@@ -2440,7 +2601,7 @@ impl App {
 
     fn ensure_markdown_images(&mut self, md: &str) {
         let urls = extract_remote_image_urls(md);
-        for url in urls.into_iter().take(16) {
+        for url in urls.into_iter().take(32) {
             if !is_safe_remote_image_url(&url) {
                 continue;
             }
@@ -2486,10 +2647,226 @@ impl App {
         }
         let jump_line = meta.and_then(|m| m.code_start_line).map(|l| l + 1);
         let path_str = path.to_string_lossy().to_string();
+        self.pending_open_problem = Some((detail.endpoint, detail.frontend_id.clone()));
         self.winc.open_file(&path_str, jump_line, Some(1));
+        self.render_problem_panel();
+    }
+
+    fn needs_workspace_folder_guidance(&self) -> Option<std::path::PathBuf> {
+        if !self.settings.workspace_folder.trim().is_empty() || self.prefs.default_dir_confirmed {
+            return None;
+        }
+        let ws = self.workspace_path.as_deref()?.trim();
+        if ws.is_empty() {
+            return None;
+        }
+        let ws_path = std::path::PathBuf::from(ws);
+        if !ws_path.is_dir() || is_recognized_leetcode_workspace(&ws_path) {
+            return None;
+        }
+        Some(ws_path)
+    }
+
+    fn start_coding_solution(&mut self, detail: ProblemDetail) {
+        if let Some(ws_path) = self.needs_workspace_folder_guidance() {
+            let cn = self.is_zh();
+            let ws_name = ws_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("workspace");
+            let title = if cn {
+                "选择刷题代码保存目录"
+            } else {
+                "Choose Solutions Folder"
+            };
+            let placeholder = if cn {
+                "首次开始答题，请选择解题文件保存位置（之后可在插件设置中修改）"
+            } else {
+                "First time coding: choose where to save solution files (changeable in settings)"
+            };
+            let items = if cn {
+                vec![
+                    (
+                        "📁 使用默认刷题目录 (~/.winc-leetcode)（推荐）".to_string(),
+                        Some("不修改当前项目，以后在普通项目窗口下默认保存到此目录".to_string()),
+                    ),
+                    (
+                        format!("📂 在当前工作区创建 ({ws_name})"),
+                        Some("仅在此目录生成 .winc-lc/ 标记，支持多个独立刷题仓库共存".to_string()),
+                    ),
+                    (
+                        "⚙️ 先去插件设置自定义目录".to_string(),
+                        Some("在 Winc「全局设置 / 项目设置」中指定「刷题工作目录」".to_string()),
+                    ),
+                ]
+            } else {
+                vec![
+                    (
+                        "📁 Use Default Folder (~/.winc-leetcode) (Recommended)".to_string(),
+                        Some("Keeps this project clean; used by default outside LeetCode workspaces".to_string()),
+                    ),
+                    (
+                        format!("📂 Use Current Workspace ({ws_name})"),
+                        Some("Marks only this folder with .winc-lc/ (supports multiple repos)".to_string()),
+                    ),
+                    (
+                        "⚙️ Configure Custom Folder in Settings".to_string(),
+                        Some("Set Workspace Folder in Global or Project plugin settings".to_string()),
+                    ),
+                ]
+            };
+            let winc = self.winc.clone();
+            let tx = self.ev_tx.clone();
+            tokio::spawn(async move {
+                if let Ok(Some(choice)) = winc.show_pick(title, placeholder, items, 0).await {
+                    let _ = tx.send(InternalEvent::WorkspaceChoiceMade {
+                        detail,
+                        workspace_path: ws_path,
+                        choice,
+                    });
+                }
+            });
+            return;
+        }
+        self.generate_and_open_solution(&detail);
+    }
+
+    fn prompt_random_pick(&self) {
+        let ep = self.endpoint();
+        let cn = self.is_zh();
+        let title = if cn { "随机一题" } else { "Pick One" };
+        let placeholder = if cn {
+            "选择抽题范围"
+        } else {
+            "Choose random problem filter"
+        };
+        let items = if cn {
+            vec![
+                (
+                    "🎲 任意未做题（推荐）".to_string(),
+                    Some("从全部未通过的免费题中随机抽取".to_string()),
+                ),
+                (
+                    "🟢 随机简单题".to_string(),
+                    Some("未做过的简单难度题目".to_string()),
+                ),
+                (
+                    "🟡 随机中等题".to_string(),
+                    Some("未做过的中等难度题目".to_string()),
+                ),
+                (
+                    "🔴 随机困难题".to_string(),
+                    Some("未做过的困难难度题目".to_string()),
+                ),
+                (
+                    "🎰 全部随机（含已做）".to_string(),
+                    Some("不限状态随机抽一道题".to_string()),
+                ),
+            ]
+        } else {
+            vec![
+                (
+                    "🎲 Random Unsolved (Recommended)".to_string(),
+                    Some("Any unsolved free problem".to_string()),
+                ),
+                (
+                    "🟢 Random Easy".to_string(),
+                    Some("Unsolved Easy problem".to_string()),
+                ),
+                (
+                    "🟡 Random Medium".to_string(),
+                    Some("Unsolved Medium problem".to_string()),
+                ),
+                (
+                    "🔴 Random Hard".to_string(),
+                    Some("Unsolved Hard problem".to_string()),
+                ),
+                (
+                    "🎰 Any Problem (Including Solved)".to_string(),
+                    Some("Pick randomly regardless of status".to_string()),
+                ),
+            ]
+        };
+
+        let winc = self.winc.clone();
+        let tx = self.ev_tx.clone();
+        tokio::spawn(async move {
+            if let Ok(Some(choice)) = winc.show_pick(title, placeholder, items, 0).await {
+                let _ = tx.send(InternalEvent::RandomPickChosen {
+                    endpoint: ep,
+                    choice,
+                });
+            }
+        });
+    }
+
+    fn spawn_pick_random_problem(&mut self, difficulty: Option<Difficulty>, unsolved_only: bool) {
+        let ep = self.endpoint();
+        let gen = self.endpoint_gen;
+        let api = self.api.clone();
+        let sess = self.current_session().cloned();
+        let exclude = self.current_detail.as_ref().map(|d| d.title_slug.clone());
+        let tx = self.ev_tx.clone();
+        self.info_banner = Some(if self.is_zh() {
+            "正在随机抽题...".to_string()
+        } else {
+            "Picking a random problem...".to_string()
+        });
+        self.render_explorer();
+
+        tokio::spawn(async move {
+            let res = api
+                .fetch_random_question(
+                    ep,
+                    sess.as_ref(),
+                    difficulty,
+                    unsolved_only,
+                    exclude.as_deref(),
+                )
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(InternalEvent::RandomProblemLoaded {
+                endpoint: ep,
+                gen,
+                difficulty,
+                unsolved_only,
+                result: res,
+            });
+        });
+    }
+
+    fn pick_random_cached_slug(
+        &self,
+        difficulty: Option<Difficulty>,
+        unsolved_only: bool,
+    ) -> Option<String> {
+        let is_premium = self
+            .current_session()
+            .map(|s| s.is_premium)
+            .unwrap_or(false);
+        let exclude = self.current_detail.as_ref().map(|d| d.title_slug.as_str());
+        let candidates: Vec<&ProblemSummary> = self
+            .problems
+            .iter()
+            .filter(|p| {
+                (is_premium || !p.paid_only)
+                    && difficulty.map(|d| p.difficulty == d).unwrap_or(true)
+                    && (!unsolved_only || p.status != ProblemStatus::Solved)
+                    && exclude != Some(p.title_slug.as_str())
+            })
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as usize)
+            .unwrap_or(1);
+        Some(candidates[seed % candidates.len()].title_slug.clone())
     }
 
     fn generate_and_open_solution(&mut self, detail: &ProblemDetail) {
+        self.active_random_slug = None;
         let dir = default_solutions_dir(
             self.workspace_path.as_deref(),
             &self.settings.workspace_folder,
@@ -2567,7 +2944,9 @@ impl App {
             .and_then(|s| parse_lc_file(&s).and_then(|m| m.code_start_line))
             .map(|l| l + 1);
 
+        self.pending_open_problem = Some((detail.endpoint, detail.frontend_id.clone()));
         self.winc.open_file(&path_str, jump_line, Some(1));
+        self.render_problem_panel();
     }
 
     fn load_problem_from_meta(
@@ -2649,6 +3028,7 @@ impl App {
         };
 
         self.judging = true;
+        self.detail_error = None;
         self.judge_seq = self.judge_seq.wrapping_add(1);
         let seq = self.judge_seq;
         self.judge_results.remove(&key);
@@ -2711,12 +3091,20 @@ impl App {
         });
     }
 
+    fn cookie_secret_key(endpoint: Endpoint) -> &'static str {
+        match endpoint {
+            Endpoint::Cn => "cookieCn",
+            Endpoint::Com => "cookieCom",
+        }
+    }
+
     fn spawn_secret_cookie_check(&self, from_settings_change: bool) {
         let winc = self.winc.clone();
         let tx = self.ev_tx.clone();
         let ep = self.endpoint();
+        let secret_key = Self::cookie_secret_key(ep);
         tokio::spawn(async move {
-            if let Ok(cookie) = winc.get_secret("cookie").await {
+            if let Ok(cookie) = winc.get_secret(secret_key).await {
                 let _ = tx.send(InternalEvent::SecretCookieLoaded {
                     endpoint: ep,
                     cookie,
@@ -3641,7 +4029,7 @@ impl App {
                         self.detail_cache.insert((endpoint, slug), detail.clone());
                         self.activate_problem_detail(detail.clone(), then_judge.is_some());
                         if then_code {
-                            self.generate_and_open_solution(&detail);
+                            self.start_coding_solution(detail.clone());
                         } else if open_existing && then_judge.is_none() {
                             self.open_existing_solution_if_present(&detail);
                         }
@@ -3652,14 +4040,11 @@ impl App {
                     Err(err) => {
                         if then_judge.is_some() {
                             let msg = if self.is_zh() {
-                                format!("加载题目信息失败，无法判题：{err}")
+                                format!("加载题目 {slug} 失败，无法判题：{err}")
                             } else {
-                                format!("Failed to load problem details for judging: {err}")
+                                format!("Failed to load problem '{slug}' for judging: {err}")
                             };
                             self.record_panel_judge_error(Some((endpoint, slug)), msg);
-                            if self.current_detail.is_none() {
-                                self.detail_error = Some(err);
-                            }
                         } else {
                             self.detail_error = Some(err);
                         }
@@ -3772,6 +4157,9 @@ impl App {
                         self.solution_article_cache
                             .insert((endpoint, sol_slug), article.clone());
                         self.active_solution = Some(article);
+                        self.sol_code_tabs.clear();
+                        self.sol_code_lang = None;
+                        self.sol_carousel_idx.clear();
                         self.solutions_error = None;
                         self.ensure_markdown_images(&md);
                     }
@@ -3819,24 +4207,43 @@ impl App {
                         } else {
                             format!("Problem #{frontend_id} not found on LeetCode")
                         };
-                        if then_judge.is_some() {
-                            self.record_panel_judge_error(None, msg.clone());
-                            if self.current_detail.is_none() {
-                                self.detail_error = Some(msg);
-                            }
+                        let same_as_panel = self
+                            .current_detail
+                            .as_ref()
+                            .map(|d| {
+                                d.endpoint == endpoint
+                                    && d.frontend_id.eq_ignore_ascii_case(&frontend_id)
+                            })
+                            .unwrap_or(false);
+                        if then_judge.is_some() && same_as_panel {
+                            self.record_panel_judge_error(None, msg);
                         } else {
                             self.detail_error = Some(msg);
                         }
                         self.render_problem_panel();
                     }
                     Err(err) => {
-                        if then_judge.is_some() {
-                            self.record_panel_judge_error(None, err.clone());
-                            if self.current_detail.is_none() {
-                                self.detail_error = Some(err);
+                        let msg = if then_judge.is_some() {
+                            if self.is_zh() {
+                                format!("加载题目 #{frontend_id} 失败，无法判题：{err}")
+                            } else {
+                                format!("Failed to load problem #{frontend_id} for judging: {err}")
                             }
                         } else {
-                            self.detail_error = Some(err);
+                            err
+                        };
+                        let same_as_panel = self
+                            .current_detail
+                            .as_ref()
+                            .map(|d| {
+                                d.endpoint == endpoint
+                                    && d.frontend_id.eq_ignore_ascii_case(&frontend_id)
+                            })
+                            .unwrap_or(false);
+                        if then_judge.is_some() && same_as_panel {
+                            self.record_panel_judge_error(None, msg);
+                        } else {
+                            self.detail_error = Some(msg);
                         }
                         self.render_problem_panel();
                     }
@@ -4002,6 +4409,146 @@ impl App {
                     }
                 }
             }
+            InternalEvent::WorkspaceChoiceMade {
+                detail,
+                workspace_path,
+                choice,
+            } => match choice {
+                0 => {
+                    self.prefs.default_dir_confirmed = true;
+                    if !cfg!(test) {
+                        let _ = save_preferences(&self.prefs);
+                    }
+                    self.info_banner = None;
+                    self.generate_and_open_solution(&detail);
+                }
+                1 => {
+                    if let Err(e) = mark_workspace_as_leetcode_dir(&workspace_path) {
+                        self.catalog_error = Some(if self.is_zh() {
+                            format!("初始化当前刷题目录失败: {e}")
+                        } else {
+                            format!("Failed to initialize workspace folder: {e}")
+                        });
+                        self.render_explorer();
+                    } else {
+                        self.info_banner = None;
+                        self.generate_and_open_solution(&detail);
+                    }
+                }
+                _ => {
+                    self.info_banner = Some(if self.is_zh() {
+                        "请前往「设置 → 插件 → LeetCode 力扣 → 刷题工作目录」选择自定义目录后再开始答题。".to_string()
+                    } else {
+                        "Configure Workspace Folder under Settings → Plugins → LeetCode, then click Code Now again.".to_string()
+                    });
+                    self.render_explorer();
+                }
+            },
+            InternalEvent::RandomPickChosen { endpoint, choice } => {
+                if endpoint != self.endpoint() {
+                    return;
+                }
+                let (diff, unsolved_only) = match choice {
+                    0 => (None, true),
+                    1 => (Some(Difficulty::Easy), true),
+                    2 => (Some(Difficulty::Medium), true),
+                    3 => (Some(Difficulty::Hard), true),
+                    _ => (None, false),
+                };
+                self.last_random_filter = (diff, unsolved_only);
+                self.spawn_pick_random_problem(diff, unsolved_only);
+            }
+            InternalEvent::RandomProblemLoaded {
+                endpoint,
+                gen,
+                difficulty,
+                unsolved_only,
+                result,
+            } => {
+                if gen != self.endpoint_gen || endpoint != self.endpoint() {
+                    return;
+                }
+                self.info_banner = None;
+                let current_slug = self
+                    .current_detail
+                    .as_ref()
+                    .map(|d| d.title_slug.as_str());
+                let picked = match result {
+                    Ok(slug)
+                        if !slug.trim().is_empty() && current_slug != Some(slug.as_str()) =>
+                    {
+                        Some(slug)
+                    }
+                    Ok(slug) if !slug.trim().is_empty() => self
+                        .pick_random_cached_slug(difficulty, unsolved_only)
+                        .or(Some(slug)),
+                    _ => self.pick_random_cached_slug(difficulty, unsolved_only),
+                };
+                if let Some(slug) = picked {
+                    self.pending_random_slug = Some(slug.clone());
+                    self.request_show_problem_panel(false);
+                    self.select_problem_by_slug(&slug, false, true, None);
+                } else {
+                    self.catalog_error = Some(if self.is_zh() {
+                        "未能抽到符合条件的题目，请稍后重试或放宽筛选条件。".to_string()
+                    } else {
+                        "No matching random problem found; try again or broaden the filter.".to_string()
+                    });
+                    self.render_explorer();
+                }
+            }
+        }
+    }
+
+    fn step_solution_carousel(&mut self, carousel_idx: usize, delta: isize) {
+        let Some(art) = &self.active_solution else {
+            return;
+        };
+        let Some(total) = solution_carousel_len(&art.content, carousel_idx) else {
+            return;
+        };
+        if total == 0 {
+            return;
+        }
+        let cur = self.sol_carousel_idx.get(&carousel_idx).copied().unwrap_or(0);
+        let next = (cur as isize + delta).clamp(0, (total - 1) as isize) as usize;
+        if next != cur {
+            self.sol_carousel_idx.insert(carousel_idx, next);
+            self.render_problem_panel();
+        }
+    }
+
+    fn active_editor_same_site_meta(&self) -> Option<LcFileMeta> {
+        let doc_id = self.active_doc_id?;
+        let meta = self.tracked_docs.get(&doc_id)?.lc_meta.clone()?;
+        (meta.endpoint == self.endpoint()).then_some(meta)
+    }
+
+    fn active_editor_other_problem_id(&self) -> Option<String> {
+        if let (Some((p_ep, p_fid)), Some(cur)) =
+            (&self.pending_open_problem, &self.current_detail)
+        {
+            if *p_ep == cur.endpoint
+                && p_fid.trim().eq_ignore_ascii_case(cur.frontend_id.trim())
+            {
+                return None;
+            }
+        }
+        let meta = self.active_editor_same_site_meta()?;
+        let same_as_panel = self
+            .current_detail
+            .as_ref()
+            .map(|d| {
+                d.endpoint == meta.endpoint
+                    && d.frontend_id
+                        .trim()
+                        .eq_ignore_ascii_case(meta.frontend_id.trim())
+            })
+            .unwrap_or(false);
+        if same_as_panel {
+            None
+        } else {
+            Some(meta.frontend_id)
         }
     }
 
@@ -4012,9 +4559,23 @@ impl App {
     }
 
     fn record_panel_judge_error(&mut self, target: Option<(Endpoint, String)>, msg: String) {
-        if let Some(key) = target.or_else(|| self.active_problem_key()) {
+        let active_key = self.active_problem_key();
+        if let Some(key) = target {
+            self.judge_results.remove(&key);
+            self.judge_errors.insert(key.clone(), msg.clone());
+            self.active_problem_tab = 3;
+            if active_key.as_ref() == Some(&key) {
+                self.detail_error = None;
+            } else {
+                // Target problem is not currently shown in the panel (e.g., panel shows A
+                // with an old Accepted while loading/judging B failed): show the error
+                // immediately so it is never hidden behind A.
+                self.detail_error = Some(msg);
+            }
+        } else if let Some(key) = active_key {
             self.judge_results.remove(&key);
             self.judge_errors.insert(key, msg);
+            self.detail_error = None;
             self.active_problem_tab = 3;
         } else {
             self.detail_error = Some(msg);
@@ -4099,6 +4660,13 @@ impl App {
             .and_then(|k| self.judge_errors.get(k))
             .map(|s| s.as_str());
 
+        let active_editor_fid = self.active_editor_other_problem_id();
+        let is_random_picked = self
+            .current_detail
+            .as_ref()
+            .map(|d| self.active_random_slug.as_deref() == Some(d.title_slug.as_str()))
+            .unwrap_or(false);
+
         let ctx = ProblemPanelCtx {
             endpoint: self.endpoint(),
             zh: self.is_zh(),
@@ -4125,12 +4693,43 @@ impl App {
             sol_search_query: &self.sol_search_query,
             active_solution: self.active_solution.as_ref(),
             loading_solution_article: self.loading_solution_article,
+            sol_code_tabs: &self.sol_code_tabs,
+            sol_code_lang: self.sol_code_lang.as_deref(),
+            sol_carousel_idx: &self.sol_carousel_idx,
+            is_random_picked,
+            active_editor_problem_id: active_editor_fid.as_deref(),
             image_keys: &self.image_keys,
             copied_tag: self.copied_tag.as_deref(),
         };
         let nodes = build_problem_panel_nodes(&ctx);
         self.winc.render_page(PAGE_PROBLEM, None, true, nodes);
     }
+}
+
+fn solution_carousel_len(raw: &str, carousel_idx: usize) -> Option<usize> {
+    let mut cur = 0usize;
+    for seg in parse_solution_segments(raw) {
+        if let SolutionSegment::ImageCarousel(slides) = seg {
+            if cur == carousel_idx {
+                return Some(slides.len());
+            }
+            cur += 1;
+        }
+    }
+    None
+}
+
+fn solution_code_tab_lang(raw: &str, group_idx: usize, tab_idx: usize) -> Option<String> {
+    let mut cur = 0usize;
+    for seg in parse_solution_segments(raw) {
+        if let SolutionSegment::CodeTabs(tabs) = seg {
+            if cur == group_idx {
+                return tabs.get(tab_idx).map(|t| t.lang.clone());
+            }
+            cur += 1;
+        }
+    }
+    None
 }
 
 fn meta_matches_panel_input(meta: &LcFileMeta, panel: &PanelTestInput) -> bool {
@@ -4588,5 +5187,265 @@ mod tests {
             params: serde_json::json!({ "document": 42 }),
         });
         assert_eq!(app.endpoint(), Endpoint::Com);
+    }
+
+    #[tokio::test]
+    async fn site_scoped_cookie_keys_and_cross_problem_detail_error_visibility() {
+        assert_eq!(App::cookie_secret_key(Endpoint::Cn), "cookieCn");
+        assert_eq!(App::cookie_secret_key(Endpoint::Com), "cookieCom");
+        assert_ne!(
+            App::cookie_secret_key(Endpoint::Cn),
+            App::cookie_secret_key(Endpoint::Com)
+        );
+
+        let (winc, _rx) = WincClient::new_test();
+        let mut app = App::new(winc).unwrap();
+        app.settings.endpoint = Endpoint::Cn;
+
+        let make_detail = |ep: Endpoint, fid: &str, slug: &str| ProblemDetail {
+            question_id: fid.to_string(),
+            frontend_id: fid.to_string(),
+            title: slug.to_string(),
+            translated_title: None,
+            title_slug: slug.to_string(),
+            difficulty: Difficulty::Easy,
+            content: Some("<p>desc</p>".to_string()),
+            translated_content: None,
+            sample_test_case: "1".to_string(),
+            example_testcases: "1".to_string(),
+            code_snippets: vec![],
+            hints: vec![],
+            topic_tags: vec![],
+            likes: 0,
+            dislikes: 0,
+            ac_rate_text: String::new(),
+            total_accepted: String::new(),
+            total_submission: String::new(),
+            endpoint: ep,
+        };
+
+        // Panel displays problem A with an Accepted result.
+        app.activate_problem_detail(make_detail(Endpoint::Cn, "1", "two-sum"), false);
+        app.judge_seq = 1;
+        app.judge_target = Some((Endpoint::Cn, "two-sum".to_string()));
+        app.handle_internal_event(InternalEvent::JudgeFinished {
+            seq: 1,
+            result: Ok(JudgeResult {
+                is_submit: true,
+                problem_id: "1".to_string(),
+                problem_slug: "two-sum".to_string(),
+                problem_title: "Two Sum".to_string(),
+                lang: "cpp".to_string(),
+                state: "SUCCESS".to_string(),
+                status_code: 10,
+                status_msg: "Accepted".to_string(),
+                run_success: true,
+                correct_answer: Some(true),
+                status_runtime: "0 ms".to_string(),
+                runtime_percentile: None,
+                status_memory: "8 MB".to_string(),
+                memory_percentile: None,
+                total_correct: Some(10),
+                total_testcases: Some(10),
+                compile_error: None,
+                full_compile_error: None,
+                runtime_error: None,
+                full_runtime_error: None,
+                last_testcase: None,
+                input_formatted: None,
+                code_output: Vec::new(),
+                expected_output: Vec::new(),
+                std_output: Vec::new(),
+                submission_id: Some("100".to_string()),
+                timestamp: "10:00:00".to_string(),
+            }),
+        });
+        assert!(app.detail_error.is_none());
+
+        // Editor holds problem B and loading B's details for submission fails.
+        app.handle_internal_event(InternalEvent::DetailLoaded {
+            endpoint: Endpoint::Cn,
+            gen: app.endpoint_gen,
+            slug: "add-two-numbers".to_string(),
+            then_code: false,
+            open_existing: false,
+            then_judge: Some(PendingJudge {
+                is_submit: true,
+                lang: "cpp".to_string(),
+                code: "class Solution {};".to_string(),
+                custom_input: None,
+            }),
+            result: Err("network timeout".to_string()),
+        });
+        // Error MUST be surfaced visibly via detail_error (never hidden behind A's Accepted).
+        let err = app.detail_error.as_deref().unwrap_or("");
+        assert!(err.contains("add-two-numbers"));
+        assert!(err.contains("network timeout"));
+        assert!(app
+            .judge_errors
+            .contains_key(&(Endpoint::Cn, "add-two-numbers".to_string())));
+
+        // Failed testcase one-click button copies last_testcase into Tab 2 (Testcase).
+        app.detail_error = None;
+        app.judge_results.insert(
+            (Endpoint::Cn, "two-sum".to_string()),
+            JudgeResult {
+                is_submit: true,
+                problem_id: "1".to_string(),
+                problem_slug: "two-sum".to_string(),
+                problem_title: "Two Sum".to_string(),
+                lang: "cpp".to_string(),
+                state: "SUCCESS".to_string(),
+                status_code: 11,
+                status_msg: "Wrong Answer".to_string(),
+                run_success: true,
+                correct_answer: Some(false),
+                status_runtime: "0 ms".to_string(),
+                runtime_percentile: None,
+                status_memory: "8 MB".to_string(),
+                memory_percentile: None,
+                total_correct: Some(5),
+                total_testcases: Some(10),
+                compile_error: None,
+                full_compile_error: None,
+                runtime_error: None,
+                full_runtime_error: None,
+                last_testcase: Some("[3,2,4]\n6".to_string()),
+                input_formatted: None,
+                code_output: vec!["[0,0]".to_string()],
+                expected_output: vec!["[1,2]".to_string()],
+                std_output: Vec::new(),
+                submission_id: Some("101".to_string()),
+                timestamp: "10:01:00".to_string(),
+            },
+        );
+        app.handle_click(&serde_json::json!({ "id": "btn_use_failed_testcase" }));
+        assert_eq!(app.active_problem_tab, 2);
+        assert_eq!(app.testcase_text, "[3,2,4]\n6");
+    }
+
+    #[tokio::test]
+    async fn workspace_guidance_triggers_only_for_unrecognized_ordinary_projects() {
+        let dir = std::env::temp_dir().join(format!("winc_lc_guide_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ordinary = dir.join("backend_service");
+        let marked = dir.join("algo_repo");
+        fs::create_dir_all(&ordinary).unwrap();
+        fs::create_dir_all(&marked).unwrap();
+        mark_workspace_as_leetcode_dir(&marked).unwrap();
+
+        let (winc, _rx) = WincClient::new_test();
+        let mut app = App::new(winc).unwrap();
+        app.prefs.default_dir_confirmed = false;
+        app.settings.workspace_folder.clear();
+
+        // Ordinary workspace prompts once.
+        app.workspace_path = Some(ordinary.to_string_lossy().to_string());
+        assert_eq!(app.needs_workspace_folder_guidance(), Some(ordinary.clone()));
+
+        // Marking a workspace with `.winc-lc/` suppresses prompting for that repo while keeping others independent.
+        app.workspace_path = Some(marked.to_string_lossy().to_string());
+        assert_eq!(app.needs_workspace_folder_guidance(), None);
+
+        // Once user confirms default `~/.winc-leetcode`, ordinary projects no longer prompt.
+        app.workspace_path = Some(ordinary.to_string_lossy().to_string());
+        app.prefs.default_dir_confirmed = true;
+        assert_eq!(app.needs_workspace_folder_guidance(), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn active_editor_return_and_random_context_clear_cleanly() {
+        let (winc, mut rx) = WincClient::new_test();
+        let mut app = App::new(winc).unwrap();
+        app.settings.endpoint = Endpoint::Cn;
+
+        let make_detail = |fid: &str, slug: &str| ProblemDetail {
+            question_id: fid.to_string(),
+            frontend_id: fid.to_string(),
+            title: slug.to_string(),
+            translated_title: None,
+            title_slug: slug.to_string(),
+            difficulty: Difficulty::Medium,
+            content: Some("<p>desc</p>".to_string()),
+            translated_content: None,
+            sample_test_case: String::new(),
+            example_testcases: String::new(),
+            code_snippets: vec![],
+            hints: vec![],
+            topic_tags: vec![],
+            likes: 0,
+            dislikes: 0,
+            ac_rate_text: String::new(),
+            total_accepted: String::new(),
+            total_submission: String::new(),
+            endpoint: Endpoint::Cn,
+        };
+
+        let d98 = make_detail("98", "validate-binary-search-tree");
+        let d2530 = make_detail("2530", "maximal-score-after-applying-k-operations");
+        app.detail_cache
+            .insert((Endpoint::Cn, d98.title_slug.clone()), d98.clone());
+        app.detail_cache
+            .insert((Endpoint::Cn, d2530.title_slug.clone()), d2530.clone());
+
+        // Editor holds #98 and panel shows #98 -> contextual bar stays hidden
+        app.active_doc_id = Some(1);
+        app.tracked_docs.insert(
+            1,
+            TrackedDocument {
+                text: "// @lc app=leetcode.cn id=98 lang=cpp\n".to_string(),
+                lc_meta: Some(LcFileMeta {
+                    endpoint: Endpoint::Cn,
+                    frontend_id: "98".to_string(),
+                    slug: Some("validate-binary-search-tree".to_string()),
+                    lang: "cpp".to_string(),
+                    code_start_line: Some(1),
+                }),
+            },
+        );
+        app.activate_problem_detail(d98.clone(), false);
+        assert_eq!(app.active_editor_other_problem_id(), None);
+        assert_eq!(app.active_random_slug, None);
+
+        // Pick One jumps to #2530 -> shows return to #98 and "Another" action
+        app.pending_random_slug = Some(d2530.title_slug.clone());
+        app.activate_problem_detail(d2530.clone(), false);
+        assert_eq!(app.active_editor_other_problem_id().as_deref(), Some("98"));
+        assert_eq!(
+            app.active_random_slug.as_deref(),
+            Some("maximal-score-after-applying-k-operations")
+        );
+
+        // Returning to active editor problem #98 clears both contextual controls
+        app.activate_problem_detail(d98.clone(), false);
+        assert_eq!(app.active_editor_other_problem_id(), None);
+        assert_eq!(app.active_random_slug, None);
+
+        // Panel previews #2530, then #2530 file opens in editor -> activeEditorChanged re-renders
+        // even though #2530 is already shown in the panel, hiding the stale "Back #98" button.
+        app.open_pages.insert(PAGE_PROBLEM.to_string());
+        app.activate_problem_detail(d2530.clone(), false);
+        assert_eq!(app.active_editor_other_problem_id().as_deref(), Some("98"));
+        while rx.try_recv().is_ok() {}
+        app.handle_document_opened(&serde_json::json!({
+            "document": 2,
+            "text": "// @lc app=leetcode.cn id=2530 lang=cpp\n"
+        }));
+        app.handle_winc_message(IncomingMessage {
+            id: None,
+            method: "winc/activeEditorChanged".to_string(),
+            params: serde_json::json!({ "document": 2 }),
+        });
+        assert_eq!(app.active_editor_other_problem_id(), None);
+        let mut saw_clean_render = false;
+        while let Ok(raw) = rx.try_recv() {
+            if raw.contains("\"winc/render\"") && raw.contains(PAGE_PROBLEM) {
+                assert!(!raw.contains("btn_back_to_editor"));
+                saw_clean_render = true;
+            }
+        }
+        assert!(saw_clean_render);
     }
 }

@@ -308,6 +308,140 @@ query questionOfToday {
         }
     }
 
+    /// Picks a random problem slug matching optional difficulty and unsolved-only filters.
+    /// Uses LeetCode's server-side random query first, with a random-offset list fallback
+    /// so non-premium users skip paid-only problems cleanly.
+    pub async fn fetch_random_question(
+        &self,
+        endpoint: Endpoint,
+        session: Option<&UserSession>,
+        difficulty: Option<Difficulty>,
+        unsolved_only: bool,
+        exclude_slug: Option<&str>,
+    ) -> Result<String> {
+        let is_premium = session.map(|s| s.is_premium).unwrap_or(false);
+        let status_filter = if unsolved_only && session.is_some() {
+            Some(ProblemStatus::Todo)
+        } else {
+            None
+        };
+
+        let mut filters = serde_json::Map::new();
+        if let Some(diff) = difficulty {
+            let d = match diff {
+                Difficulty::Easy => "EASY",
+                Difficulty::Medium => "MEDIUM",
+                Difficulty::Hard => "HARD",
+            };
+            filters.insert("difficulty".to_string(), json!(d));
+        }
+        if let Some(ProblemStatus::Todo) = status_filter {
+            filters.insert("status".to_string(), json!("NOT_STARTED"));
+        }
+
+        let variables = json!({
+            "categorySlug": "",
+            "filters": Value::Object(filters)
+        });
+
+        for _ in 0..4 {
+            match endpoint {
+                Endpoint::Cn => {
+                    let q = r#"
+query problemsetRandomFilteredQuestion($categorySlug: String!, $filters: QuestionListFilterInput) {
+  problemsetRandomFilteredQuestion(categorySlug: $categorySlug, filters: $filters)
+}
+"#;
+                    if let Ok(resp) = self
+                        .graphql(
+                            endpoint,
+                            session,
+                            Some("problemsetRandomFilteredQuestion"),
+                            q,
+                            variables.clone(),
+                        )
+                        .await
+                    {
+                        if let Some(slug) = resp["data"]["problemsetRandomFilteredQuestion"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            if exclude_slug != Some(slug) {
+                                return Ok(slug.to_string());
+                            }
+                        }
+                    }
+                }
+                Endpoint::Com => {
+                    let q = r#"
+query randomQuestion($categorySlug: String, $filters: QuestionListFilterInput) {
+  randomQuestion(categorySlug: $categorySlug, filters: $filters) {
+    titleSlug
+    isPaidOnly
+  }
+}
+"#;
+                    if let Ok(resp) = self
+                        .graphql(endpoint, session, Some("randomQuestion"), q, variables.clone())
+                        .await
+                    {
+                        let node = &resp["data"]["randomQuestion"];
+                        let slug = node["titleSlug"].as_str().unwrap_or("").trim();
+                        let paid = node["isPaidOnly"].as_bool().unwrap_or(false);
+                        if !slug.is_empty() && (is_premium || !paid) && exclude_slug != Some(slug) {
+                            return Ok(slug.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fallback: sample a random window from the filtered problem list and pick a free problem.
+        let (total, first_batch) = self
+            .fetch_problem_list(endpoint, session, 0, 20, None, difficulty, status_filter, None)
+            .await?;
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as usize)
+            .unwrap_or(1);
+
+        let candidates = if total > 20 {
+            let max_skip = total.saturating_sub(20);
+            let skip = seed % (max_skip + 1);
+            self.fetch_problem_list(
+                endpoint,
+                session,
+                skip,
+                20,
+                None,
+                difficulty,
+                status_filter,
+                None,
+            )
+            .await
+            .map(|(_, list)| list)
+            .unwrap_or(first_batch)
+        } else {
+            first_batch
+        };
+
+        let eligible: Vec<&ProblemSummary> = candidates
+            .iter()
+            .filter(|p| {
+                (is_premium || !p.paid_only)
+                    && (!unsolved_only || p.status != ProblemStatus::Solved)
+                    && exclude_slug != Some(p.title_slug.as_str())
+            })
+            .collect();
+        if !eligible.is_empty() {
+            return Ok(eligible[seed % eligible.len()].title_slug.clone());
+        }
+        if let Some(any) = candidates.iter().find(|p| is_premium || !p.paid_only) {
+            return Ok(any.title_slug.clone());
+        }
+        Err(anyhow!("No matching random problem found"))
+    }
+
     /// Fetches exact server-side Easy / Medium / Hard problem totals in one GraphQL call.
     pub async fn fetch_difficulty_counts(
         &self,
@@ -1663,7 +1797,11 @@ query ugcArticleSolutionArticle($slug: String, $topicId: ID) {
                 .await
                 .with_context(|| format!("DNS lookup failed for {host}"))?
                 .collect();
-            if resolved.is_empty() || resolved.iter().any(|a| !is_public_ip(a.ip())) {
+            if resolved.is_empty()
+                || resolved
+                    .iter()
+                    .any(|a| !is_allowed_resolved_image_ip(a.ip()))
+            {
                 return Err(anyhow!("Blocked non-public address for image host: {host}"));
             }
 
@@ -1980,6 +2118,28 @@ fn is_public_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// Allows public IPs plus `198.18.0.0/15` (RFC 2544) when resolved from a real HTTPS hostname,
+/// so users running local TUN Fake-IP proxies (e.g., Clash / Mihomo / Sing-box / Surge) can
+/// still load remote images while all private, loopback, link-local, and CGNAT ranges stay blocked.
+fn is_allowed_resolved_image_ip(ip: std::net::IpAddr) -> bool {
+    if is_public_ip(ip) {
+        return true;
+    }
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 198 && (o[1] & 0xFE) == 18
+        }
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(|v4| {
+                let o = v4.octets();
+                o[0] == 198 && (o[1] & 0xFE) == 18
+            })
+            .unwrap_or(false),
+    }
+}
+
 fn leetcode_image_referer(host: &str) -> Option<&'static str> {
     let h = host.trim_end_matches('.').to_ascii_lowercase();
     if h == "leetcode.cn"
@@ -2034,6 +2194,18 @@ mod tests {
         assert!(is_public_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
         assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
         assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1))));
+        // Literal 198.18/15 URLs remain blocked, while DNS-resolved Fake-IP TUN addresses are allowed.
+        assert!(!is_safe_remote_image_url("https://198.19.4.241/fake.png"));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(198, 19, 4, 241))));
+        assert!(is_allowed_resolved_image_ip(IpAddr::V4(Ipv4Addr::new(
+            198, 19, 4, 241
+        ))));
+        assert!(!is_allowed_resolved_image_ip(IpAddr::V4(Ipv4Addr::new(
+            192, 168, 1, 1
+        ))));
+        assert!(!is_allowed_resolved_image_ip(IpAddr::V4(Ipv4Addr::new(
+            169, 254, 169, 254
+        ))));
         assert!(!is_public_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
         assert!(!is_public_ip(IpAddr::V6(
             "::ffff:127.0.0.1".parse().unwrap()
