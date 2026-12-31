@@ -25,6 +25,8 @@ An **unofficial**, cross-platform native Rust **Code Plugin** bringing the class
     - **Rust**: Managed `rust-project.json` indexing standalone `*.rs` files as isolated crates with auto-discovered `sysroot` (skipped when `Cargo.toml` exists).
     - **Go / Dart / Java / C# / Kotlin / Swift / PHP / Scala / Ruby**: Language-appropriate workspace configs and non-submitted preambles.
 
+**Import a shared list:** In Manage Lists → Add by Slug / URL, paste a `https://leetcode.cn/problem-list/<slug>/` or `https://leetcode.com/problem-list/<slug>/` link for the active site. The plugin imports the title and questions in list order and keeps the link across restarts. Refresh reloads the list; Remove only removes the local entry. Sign in first if required. Empty, inaccessible or incomplete lists are not added.
+
 ## Workspace Layout
 
 ```text

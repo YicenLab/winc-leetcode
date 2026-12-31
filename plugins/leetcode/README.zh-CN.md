@@ -24,6 +24,8 @@
     - **Rust**：自动维护 `rust-project.json`（自动探测 `sysroot`、每题独立 crate、支持子目录，目录已有 `Cargo.toml` 时自动跳过），补齐 `Solution` 与 `ListNode::new` / `TreeNode::new`。
     - **Go / Dart / Java / C# / Kotlin / Swift / PHP / Scala / Ruby**：按语言生成对应配置或在 `@lc code=start` 上方注入非提交标准导入与节点类。
 
+**导入分享题单**：在「管理题单 → 按链接 / Slug 添加」中粘贴当前站点的 `https://leetcode.cn/problem-list/<slug>/` 或 `https://leetcode.com/problem-list/<slug>/` 链接。插件按题单顺序读取名称和题目，重启后保留链接；刷新可重新加载，移除仅删除本地条目。需要登录的题单请先登录；空题单、无权限或查询不完整时不会添加。
+
 ## 刷题目录结构
 
 ```text

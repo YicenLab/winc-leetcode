@@ -974,6 +974,7 @@ impl App {
                 self.tag_pages.clear();
                 self.plan_details.clear();
                 self.custom_plan_items.clear();
+                self.reload_expanded_shared_lists();
                 self.spawn_fetch_daily(false);
                 self.spawn_fetch_difficulty_counts();
                 self.spawn_fetch_user_progress();
@@ -1626,6 +1627,18 @@ impl App {
         self.spawn_fetch_study_plan_detail(slug, false);
     }
 
+    fn reload_expanded_shared_lists(&mut self) {
+        for entry in self.prefs.plans_for(self.endpoint()) {
+            if entry.slug.starts_with("shared:")
+                && self
+                    .expanded_nodes
+                    .contains(&format!("plan:{}", entry.slug))
+            {
+                self.ensure_plan_loaded(&entry.slug);
+            }
+        }
+    }
+
     fn spawn_fetch_study_plan_detail(&self, slug: &str, add_to_saved: bool) {
         let api = self.api.clone();
         let ep = self.endpoint();
@@ -1635,10 +1648,14 @@ impl App {
         let tx = self.ev_tx.clone();
         let slug_owned = slug.to_string();
         tokio::spawn(async move {
-            let res = api
-                .fetch_study_plan_detail(ep, sess.as_ref(), &slug_owned, zh)
-                .await
-                .map_err(|e| format!("{e:#}"));
+            let res = if let Some(shared_slug) = slug_owned.strip_prefix("shared:") {
+                api.fetch_shared_list_detail(ep, sess.as_ref(), shared_slug, zh)
+                    .await
+            } else {
+                api.fetch_study_plan_detail(ep, sess.as_ref(), &slug_owned, zh)
+                    .await
+            }
+            .map_err(|e| format!("{e:#}"));
             let _ = tx.send(InternalEvent::StudyPlanDetailLoaded {
                 endpoint: ep,
                 gen,
@@ -1923,6 +1940,8 @@ impl App {
                     } else {
                         format!("Custom list · {} problems", p.problem_ids.len())
                     }
+                } else if let Some(slug) = p.slug.strip_prefix("shared:") {
+                    if cn { format!("分享题单 · {slug}") } else { format!("Shared list · {slug}") }
                 } else if cn {
                     format!("官方题单 · {}", p.slug)
                 } else {
@@ -3389,6 +3408,7 @@ impl App {
                             self.status_pages.clear();
                             self.tag_pages.clear();
                             self.plan_details.clear();
+                            self.reload_expanded_shared_lists();
                             self.update_explorer_badge();
                             self.render_all_open_pages();
                             self.spawn_fetch_catalog_batch(0, false, Some(0));
@@ -3690,18 +3710,28 @@ impl App {
                 }
                 match result {
                     Ok(detail) => {
-                        if add_to_saved {
-                            let mut saved = self.prefs.plans_for(endpoint);
-                            if !saved.iter().any(|p| p.slug == detail.slug) {
-                                saved.push(SavedPlanEntry {
-                                    slug: detail.slug.clone(),
-                                    name: detail.name.clone(),
-                                    is_custom: false,
-                                    problem_ids: Vec::new(),
-                                });
-                                self.prefs.set_plans_for(endpoint, saved);
-                                let _ = save_preferences(&self.prefs);
+                        if !add_to_saved && detail.slug.starts_with("shared:")
+                            && !self.prefs.plans_for(endpoint).iter().any(|p| p.slug == detail.slug)
+                        {
+                            return; // A refresh completed after the list was removed.
+                        }
+                        if add_to_saved || detail.slug.starts_with("shared:") {
+                            let mut prefs = self.prefs.clone();
+                            if update_saved_plan(&mut prefs, endpoint, &detail, add_to_saved) {
+                                if save_preferences(&prefs).is_err() {
+                                    self.info_banner = None;
+                                    self.catalog_error = Some(if self.is_zh() {
+                                        "无法保存题单配置，请检查本地文件权限。".to_string()
+                                    } else {
+                                        "Could not save list preferences. Check local file permissions.".to_string()
+                                    });
+                                    self.render_explorer();
+                                    return;
+                                }
+                                self.prefs = prefs;
                             }
+                        }
+                        if add_to_saved {
                             self.info_banner = Some(if self.is_zh() {
                                 format!("已添加题单「{}」", detail.name)
                             } else {
@@ -3759,14 +3789,14 @@ impl App {
                         let winc = self.winc.clone();
                         let tx = self.ev_tx.clone();
                         let title = if cn {
-                            "按 Slug 或链接添加官方题单"
+                            "按 Slug 或链接添加题单"
                         } else {
-                            "Add Official Study Plan by Slug or URL"
+                            "Add Study Plan or Shared List by URL"
                         };
                         let placeholder = if cn {
-                            "例如 leetcode-75 或 https://leetcode.cn/studyplan/top-100-liked/"
+                            "例如 leetcode-75 或 https://leetcode.cn/problem-list/链接ID/"
                         } else {
-                            "e.g. leetcode-75 or https://leetcode.com/studyplan/top-100-liked/"
+                            "e.g. leetcode-75 or https://leetcode.com/problem-list/list-id/"
                         };
                         tokio::spawn(async move {
                             if let Ok(Some(raw)) = winc.show_input(title, "", placeholder, false).await {
@@ -3853,6 +3883,7 @@ impl App {
                 let _ = save_preferences(&self.prefs);
                 self.expanded_nodes.remove(&format!("plan:{slug}"));
                 self.custom_plan_items.remove(&slug);
+                self.plan_details.remove(&slug);
                 self.info_banner = Some(if self.is_zh() {
                     format!("已删除题单「{removed_name}」")
                 } else {
@@ -3864,7 +3895,19 @@ impl App {
                 if endpoint != self.endpoint() {
                     return;
                 }
-                let slug = normalize_study_plan_slug(&raw);
+                let slug = match shared_list_slug(&raw, endpoint) {
+                    Ok(Some(slug)) => format!("shared:{slug}"),
+                    Ok(None) => normalize_study_plan_slug(&raw),
+                    Err(()) => {
+                        self.catalog_error = Some(if self.is_zh() {
+                            "分享题单链接无效，或与当前力扣站点不符。".to_string()
+                        } else {
+                            "Invalid shared list URL or it belongs to a different LeetCode site.".to_string()
+                        });
+                        self.render_explorer();
+                        return;
+                    }
+                };
                 if slug.is_empty() {
                     self.catalog_error = Some(if self.is_zh() {
                         "无效的题单 slug 或链接".to_string()
@@ -4810,6 +4853,70 @@ fn extract_tag_bucket(item_id: &str) -> Option<(&str, usize)> {
     Some((slug, page))
 }
 
+/// Adds a newly loaded plan, or updates the title of an existing shared list.
+fn update_saved_plan(
+    prefs: &mut UserPreferencesCache,
+    endpoint: Endpoint,
+    detail: &StudyPlanDetail,
+    add_to_saved: bool,
+) -> bool {
+    let mut saved = prefs.plans_for(endpoint);
+    if let Some(entry) = saved.iter_mut().find(|p| p.slug == detail.slug) {
+        if !detail.slug.starts_with("shared:") || entry.name == detail.name {
+            return false;
+        }
+        entry.name = detail.name.clone();
+    } else if add_to_saved {
+        saved.push(SavedPlanEntry {
+            slug: detail.slug.clone(),
+            name: detail.name.clone(),
+            is_custom: false,
+            problem_ids: Vec::new(),
+        });
+    } else {
+        return false;
+    }
+    prefs.set_plans_for(endpoint, saved);
+    true
+}
+
+/// A shared problem-list URL is distinct from an official study plan slug.
+fn shared_list_slug(raw: &str, endpoint: Endpoint) -> std::result::Result<Option<String>, ()> {
+    let raw = raw.trim();
+    if !raw.contains("/problem-list") {
+        return Ok(None);
+    }
+    let url = reqwest::Url::parse(raw).map_err(|_| ())?;
+    if !url.path().starts_with("/problem-list") {
+        return Ok(None);
+    }
+    let expected_host = match endpoint {
+        Endpoint::Cn => "leetcode.cn",
+        Endpoint::Com => "leetcode.com",
+    };
+    if url.scheme() != "https"
+        || url.host_str() != Some(expected_host)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
+        return Err(());
+    }
+    let slug = url
+        .path()
+        .strip_prefix("/problem-list/")
+        .ok_or(())?
+        .trim_end_matches('/');
+    if slug.is_empty()
+        || !slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(());
+    }
+    Ok(Some(slug.to_owned()))
+}
+
 fn normalize_study_plan_slug(raw: &str) -> String {
     let s = raw.trim().trim_end_matches('/');
     if let Some(idx) = s.find("/studyplan/") {
@@ -4904,6 +5011,94 @@ fn line_col_to_byte(text: &str, target_line: usize, target_col: usize) -> usize 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_list_link_is_parsed_without_changing_case_or_site() {
+        assert_eq!(
+            shared_list_slug(
+                "https://leetcode.cn/problem-list/AbC123/?foo=bar",
+                Endpoint::Cn
+            )
+            .unwrap(),
+            Some("AbC123".to_owned())
+        );
+        assert_eq!(
+            shared_list_slug("https://leetcode.com/problem-list/my-list/", Endpoint::Com).unwrap(),
+            Some("my-list".to_owned())
+        );
+        assert_eq!(shared_list_slug("leetcode-75", Endpoint::Cn).unwrap(), None);
+        assert_eq!(
+            shared_list_slug("https://leetcode.cn/studyplan/top-100-liked/", Endpoint::Cn).unwrap(),
+            None
+        );
+        assert!(
+            shared_list_slug("https://leetcode.com/problem-list/AbC123/", Endpoint::Cn).is_err()
+        );
+        assert!(
+            shared_list_slug("https://example.com/problem-list/AbC123/", Endpoint::Cn).is_err()
+        );
+        assert!(shared_list_slug("https://leetcode.cn/problem-list/", Endpoint::Cn).is_err());
+        assert!(shared_list_slug(
+            "https://leetcode.cn/problem-list/AbC123/extra",
+            Endpoint::Cn
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn shared_list_saved_preferences_round_trip_and_site_isolation() {
+        let mut prefs = UserPreferencesCache::default();
+        let mut detail = StudyPlanDetail {
+            slug: "shared:AbC123".into(),
+            name: "Graph practice".into(),
+            question_num: 1,
+            premium_only: false,
+            sub_groups: Vec::new(),
+        };
+        assert!(update_saved_plan(&mut prefs, Endpoint::Cn, &detail, true));
+        assert!(!update_saved_plan(&mut prefs, Endpoint::Cn, &detail, true));
+        let json = serde_json::to_string(&prefs).unwrap();
+        let mut restored: UserPreferencesCache = serde_json::from_str(&json).unwrap();
+        let saved = restored.plans_for(Endpoint::Cn);
+        let entry = saved.iter().find(|p| p.slug == detail.slug).unwrap();
+        assert_eq!(entry.name, "Graph practice");
+        assert!(!entry.is_custom);
+        assert!(entry.problem_ids.is_empty());
+        assert!(!restored
+            .plans_for(Endpoint::Com)
+            .iter()
+            .any(|p| p.slug == detail.slug));
+
+        detail.name = "Updated graph practice".into();
+        assert!(update_saved_plan(
+            &mut restored,
+            Endpoint::Cn,
+            &detail,
+            false
+        ));
+        assert_eq!(
+            restored
+                .plans_for(Endpoint::Cn)
+                .iter()
+                .find(|p| p.slug == detail.slug)
+                .unwrap()
+                .name,
+            detail.name
+        );
+
+        let mut saved = restored.plans_for(Endpoint::Cn);
+        saved.retain(|p| p.slug != detail.slug);
+        restored.set_plans_for(Endpoint::Cn, saved);
+        assert!(!update_saved_plan(
+            &mut restored,
+            Endpoint::Cn,
+            &detail,
+            false
+        ));
+        assert!(!restored
+            .plans_for(Endpoint::Cn)
+            .iter()
+            .any(|p| p.slug == detail.slug));
+    }
 
     #[test]
     fn panel_test_input_only_matches_same_problem_and_endpoint() {

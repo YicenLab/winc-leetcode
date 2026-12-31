@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Shared Problem Lists**: Import read-only, site-matched `/problem-list/<slug>/` URLs through Manage Lists. Preserve question order and the list across restarts, with refresh, removal and bilingual error messages.
+
 ## 0.1.2 - 2026-12-31
 
 - **Site-Isolated Manual Cookies**: Split the manual Cookie setting into separate `cookieCn` (`leetcode.cn`) and `cookieCom` (`leetcode.com`) secrets so switching endpoints never sends one site's session cookie to the other.
