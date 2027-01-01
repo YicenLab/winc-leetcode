@@ -6,11 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, Semaphore};
 
-use crate::browser_auth::{browser_interactive_sign_in, clear_browser_profile};
+use crate::browser_auth::{browser_interactive_sign_in, clear_browser_profile, BrowserSignInError};
 use crate::codegen::{
     build_solution_path, ensure_lsp_subdir_files, ensure_lsp_workspace_files,
     extract_submission_code, find_existing_solution_file, find_existing_solution_file_any_lang,
-    generate_solution_content, parse_lc_file, resolve_lsp_workspace_root,
+    generate_solution_content, match_snippet_lang, normalize_lang_slug, parse_lc_file,
 };
 use crate::html2md::{
     encode_base64, extract_remote_image_urls, html_to_markdown, normalize_solution_markdown,
@@ -18,17 +18,17 @@ use crate::html2md::{
 };
 use crate::leetcode::{is_safe_remote_image_url, now_epoch_secs, LeetCodeApi};
 use crate::models::{
-    default_study_plans, AccountFavoriteCatalog, AccountFavoritesState, CachedCatalog, DailyChallenge, Difficulty, DifficultyCounts, Endpoint,
-    JudgeResult, LcFileMeta, PluginSettings, ProblemDetail, ProblemStatus, ProblemSummary,
-    SavedPlanEntry, SolutionArticle, SolutionSummary, StoredSessions, StudyPlanDetail,
-    StudyPlanSummary, TagCategoryGroup, TrackedDocument, UserPreferencesCache, UserProgressCounts,
-    UserSession,
+    default_study_plans, AccountFavoriteCatalog, AccountFavoritesState, CachedCatalog,
+    CrossProblemJudgeNotice, DailyChallenge, Difficulty, DifficultyCounts, Endpoint, JudgeResult,
+    LcFileMeta, PluginSettings, ProblemDetail, ProblemStatus, ProblemSummary, SavedPlanEntry,
+    SolutionArticle, SolutionSummary, StoredSessions, StudyPlanDetail, StudyPlanSummary,
+    TagCategoryGroup, TrackedDocument, UserPreferencesCache, UserProgressCounts, UserSession,
 };
 use crate::protocol::{IncomingMessage, WincClient};
 use crate::storage::{
     default_solutions_dir, is_recognized_leetcode_workspace, load_catalog, load_preferences,
     load_sessions, mark_workspace_as_leetcode_dir, resolve_solutions_dir_path, save_catalog,
-    save_preferences, save_sessions,
+    save_preferences, save_sessions, workspace_has_root_lc_file,
 };
 use crate::ui::{
     build_explorer_nodes, build_problem_panel_nodes, sort_problems_naturally, ExplorerRenderCtx,
@@ -44,6 +44,17 @@ enum InternalEvent {
         endpoint: Endpoint,
         result: Result<UserSession, String>,
         silent: bool,
+        offer_cookie_fallback: bool,
+    },
+    BrowserFallbackChosen {
+        endpoint: Endpoint,
+        choice: usize,
+    },
+    ActiveEditorSynced {
+        seq: u64,
+        doc_id: Option<i64>,
+        only_when_panel_empty: bool,
+        result: Result<Option<(i64, String)>, String>,
     },
     CatalogBatchLoaded {
         endpoint: Endpoint,
@@ -180,6 +191,7 @@ enum InternalEvent {
         then_code: bool,
         open_existing: bool,
         then_judge: Option<PendingJudge>,
+        preferred_lang: Option<String>,
         result: Result<ProblemDetail, String>,
     },
     SolutionsLoaded {
@@ -208,6 +220,7 @@ enum InternalEvent {
         gen: u64,
         frontend_id: String,
         then_judge: Option<PendingJudge>,
+        preferred_lang: Option<String>,
         result: Result<Option<String>, String>,
     },
     JudgeFinished {
@@ -287,6 +300,15 @@ struct PendingJudge {
 /// Receives JSON-RPC notifications from Winc on stdin and async completion events
 /// via `ev_rx`. Monotonic `*_seq` counters guard debounced searches, solution queries,
 /// and transient UI copy feedback against stale out-of-order async replies.
+#[derive(Debug, Clone)]
+struct JudgeTargetMeta {
+    endpoint: Endpoint,
+    title_slug: String,
+    frontend_id: String,
+    title: String,
+    is_submit: bool,
+}
+
 pub struct App {
     winc: WincClient,
     api: LeetCodeApi,
@@ -294,6 +316,7 @@ pub struct App {
     ev_rx: mpsc::UnboundedReceiver<InternalEvent>,
 
     settings: PluginSettings,
+    last_settings_endpoint: Endpoint,
     sessions: StoredSessions,
     prefs: UserPreferencesCache,
     workspace_path: Option<String>,
@@ -302,6 +325,8 @@ pub struct App {
     supported_requests: HashSet<String>,
     tracked_docs: HashMap<i64, TrackedDocument>,
     active_doc_id: Option<i64>,
+    active_editor_meta: Option<(i64, LcFileMeta)>,
+    editor_sync_seq: u64,
     plugin_activated: bool,
     secret_cookie_checked: bool,
     endpoint_gen: u64,
@@ -395,6 +420,9 @@ pub struct App {
     judge_seq: u64,
     judge_status_text: Option<String>,
     judge_target: Option<(Endpoint, String)>,
+    judge_target_meta: Option<JudgeTargetMeta>,
+    cross_judge_notice: Option<CrossProblemJudgeNotice>,
+    pending_result_tab_slug: Option<(Endpoint, String)>,
     judge_results: HashMap<(Endpoint, String), JudgeResult>,
     judge_errors: HashMap<(Endpoint, String), String>,
 }
@@ -417,6 +445,7 @@ impl App {
             ev_tx,
             ev_rx,
             settings,
+            last_settings_endpoint: Endpoint::Cn,
             sessions,
             prefs,
             workspace_path: None,
@@ -424,6 +453,8 @@ impl App {
             supported_requests: HashSet::new(),
             tracked_docs: HashMap::new(),
             active_doc_id: None,
+            active_editor_meta: None,
+            editor_sync_seq: 0,
             plugin_activated: false,
             secret_cookie_checked: false,
             endpoint_gen: 0,
@@ -502,6 +533,9 @@ impl App {
             judge_seq: 0,
             judge_status_text: None,
             judge_target: None,
+            judge_target_meta: None,
+            cross_judge_notice: None,
+            pending_result_tab_slug: None,
             judge_results: HashMap::new(),
             judge_errors: HashMap::new(),
         })
@@ -624,6 +658,9 @@ impl App {
                         self.render_explorer();
                     } else if page == PAGE_PROBLEM {
                         self.render_problem_panel();
+                        if self.supported_requests.contains("winc/getEditor") {
+                            self.spawn_sync_active_editor(true);
+                        }
                     }
                 }
             }
@@ -659,6 +696,9 @@ impl App {
             "winc/documentClosed" => {
                 if let Some(doc_id) = params.get("document").and_then(|v| v.as_i64()) {
                     self.tracked_docs.remove(&doc_id);
+                    if self.active_editor_meta.as_ref().map(|(id, _)| *id) == Some(doc_id) {
+                        self.active_editor_meta = None;
+                    }
                     if self.active_doc_id == Some(doc_id) {
                         self.active_doc_id = None;
                         if self.open_pages.contains(PAGE_PROBLEM) {
@@ -672,29 +712,28 @@ impl App {
                 self.active_doc_id = params.get("document").and_then(|v| v.as_i64());
                 let mut triggered_load = false;
                 if let Some(doc_id) = self.active_doc_id {
-                    if self.open_pages.contains(PAGE_PROBLEM) {
-                        if let Some(meta) = self
-                            .tracked_docs
-                            .get(&doc_id)
-                            .and_then(|d| d.lc_meta.clone())
-                        {
-                            // Never silently switch sites when clicking a tab from another site.
-                            if meta.endpoint == self.endpoint() {
-                                let already_shown = self
-                                    .current_detail
-                                    .as_ref()
-                                    .map(|d| {
-                                        d.endpoint == meta.endpoint
-                                            && d.frontend_id == meta.frontend_id
-                                    })
-                                    .unwrap_or(false);
-                                if !already_shown {
-                                    self.load_problem_from_meta(meta, None);
-                                    triggered_load = true;
-                                }
+                    if let Some(tracked) = self.tracked_docs.get(&doc_id) {
+                        self.active_editor_meta = tracked
+                            .lc_meta
+                            .clone()
+                            .map(|meta| (doc_id, meta));
+                        if self.open_pages.contains(PAGE_PROBLEM) {
+                            if let Some(meta) = tracked.lc_meta.clone() {
+                                triggered_load = self.maybe_sync_panel_to_editor_meta(meta);
                             }
                         }
+                    } else {
+                        if self.active_editor_meta.as_ref().map(|(id, _)| *id) != Some(doc_id) {
+                            self.active_editor_meta = None;
+                        }
+                        if self.open_pages.contains(PAGE_PROBLEM)
+                            && self.supported_requests.contains("winc/getEditor")
+                        {
+                            self.spawn_sync_active_editor(false);
+                        }
                     }
+                } else {
+                    self.active_editor_meta = None;
                 }
                 if !triggered_load && self.open_pages.contains(PAGE_PROBLEM) {
                     self.render_problem_panel();
@@ -710,13 +749,28 @@ impl App {
     fn apply_settings(&mut self, map: &serde_json::Map<String, Value>, user_changed: bool) {
         let prev_lang = self.settings.default_language.clone();
         self.settings.update_from_json(map);
+        let raw_settings_ep = self.settings.endpoint;
         if user_changed {
-            self.prefs.endpoint_override = None;
-            let _ = save_preferences(&self.prefs);
+            if raw_settings_ep != self.last_settings_endpoint {
+                self.last_settings_endpoint = raw_settings_ep;
+                self.prefs.endpoint_override = None;
+                if !cfg!(test) {
+                    let _ = save_preferences(&self.prefs);
+                }
+            } else if let Some(override_ep) = self.prefs.endpoint_override {
+                // Keep quick-toggled site override when user edits unrelated settings (e.g. defaultLanguage).
+                self.settings.endpoint = override_ep;
+            }
             if self.settings.default_language != prev_lang {
-                self.selected_lang = self.settings.default_language.clone();
+                self.selected_lang = self
+                    .current_detail
+                    .as_ref()
+                    .and_then(|d| match_snippet_lang(&d.code_snippets, &self.settings.default_language))
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| self.settings.default_language.clone());
             }
         } else {
+            self.last_settings_endpoint = raw_settings_ep;
             if let Some(override_ep) = self.prefs.endpoint_override {
                 self.settings.endpoint = override_ep;
             }
@@ -818,6 +872,10 @@ impl App {
         self.judge_seq += 1;
         self.judge_status_text = None;
         self.judge_target = None;
+        self.judge_target_meta = None;
+        self.cross_judge_notice = None;
+        self.pending_result_tab_slug = None;
+        self.editor_sync_seq += 1;
         self.load_cached_catalog_for_endpoint();
         self.update_explorer_badge();
     }
@@ -1019,6 +1077,7 @@ impl App {
                             endpoint: ep,
                             result: res,
                             silent: true,
+                            offer_cookie_fallback: false,
                         });
                     });
                 }
@@ -1050,6 +1109,21 @@ impl App {
                 } else {
                     self.handle_action("preview");
                 }
+            }
+            "btn_open_cross_judge" => {
+                if let Some(notice) = self.cross_judge_notice.take() {
+                    if notice.endpoint == self.endpoint() {
+                        self.pending_result_tab_slug =
+                            Some((notice.endpoint, notice.title_slug.clone()));
+                        self.select_problem_by_slug(&notice.title_slug, false, false, None);
+                    } else {
+                        self.render_problem_panel();
+                    }
+                }
+            }
+            "btn_dismiss_cross_judge" => {
+                self.cross_judge_notice = None;
+                self.render_problem_panel();
             }
             "btn_code_now" => {
                 if let Some(detail) = self.current_detail.clone() {
@@ -2244,7 +2318,7 @@ impl App {
         match action {
             "sign_in" => self.prompt_sign_in_choice(),
             "switch_endpoint" => {
-                self.request_show_problem_panel(false);
+                self.request_show_page(PAGE_EXPLORER, false);
                 let next = self.endpoint().toggled();
                 self.settings.endpoint = next;
                 self.prefs.endpoint_override = Some(next);
@@ -2253,7 +2327,7 @@ impl App {
             }
             "search" => {
                 if self.problems.is_empty() {
-                    self.request_show_problem_panel(false);
+                    self.request_show_page(PAGE_EXPLORER, false);
                     self.spawn_fetch_catalog_batch(0, false, Some(0));
                 } else {
                     self.prompt_quick_search();
@@ -2303,10 +2377,6 @@ impl App {
         let Some(doc_id) = params.get("document").and_then(|v| v.as_i64()) else {
             return;
         };
-        let path = params
-            .get("path")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
         let text = params
             .get("text")
             .and_then(|v| v.as_str())
@@ -2314,22 +2384,10 @@ impl App {
             .to_string();
         let lc_meta = parse_lc_file(&text);
 
-        if self.settings.lsp_friendly {
-            if let (Some(ref p), Some(ref meta)) = (&path, &lc_meta) {
-                let file_path = std::path::Path::new(p);
-                let configured_dir = resolve_solutions_dir_path(
-                    self.workspace_path.as_deref(),
-                    &self.settings.workspace_folder,
-                );
-                if let Some(root_dir) = resolve_lsp_workspace_root(file_path, &configured_dir) {
-                    ensure_lsp_workspace_files(&root_dir, &meta.lang);
-                    if let Some(parent) = file_path.parent() {
-                        ensure_lsp_subdir_files(&root_dir, parent, &meta.lang, &text);
-                    }
-                }
-            }
+        // Purely read-only: opening a file never writes `.winc-lc` or LSP configs into a project.
+        if self.active_doc_id == Some(doc_id) {
+            self.active_editor_meta = lc_meta.clone().map(|m| (doc_id, m));
         }
-
         self.tracked_docs
             .insert(doc_id, TrackedDocument { text, lc_meta });
         if self.active_doc_id == Some(doc_id) && self.open_pages.contains(PAGE_PROBLEM) {
@@ -2350,6 +2408,9 @@ impl App {
                     apply_incremental_change(&mut doc.text, ch);
                 }
                 doc.lc_meta = parse_lc_file(&doc.text);
+            }
+            if self.active_doc_id == Some(doc_id) {
+                self.active_editor_meta = doc.lc_meta.clone().map(|m| (doc_id, m));
             }
         }
     }
@@ -2438,15 +2499,95 @@ impl App {
             Some(self.settings.browser_path.clone())
         };
         tokio::spawn(async move {
-            let res = browser_interactive_sign_in(&api, endpoint, custom_browser.as_deref(), zh)
-                .await
-                .map_err(|e| format!("{e:#}"));
+            let (result, offer_cookie_fallback) =
+                match browser_interactive_sign_in(&api, endpoint, custom_browser.as_deref(), zh)
+                    .await
+                {
+                    Ok(sess) => (Ok(sess), false),
+                    Err(BrowserSignInError::Cancelled(msg)) => (Err(msg), false),
+                    Err(BrowserSignInError::CaptureFailed(msg)) => (Err(msg), true),
+                };
             let _ = tx.send(InternalEvent::SessionVerified {
                 endpoint,
-                result: res,
+                result,
                 silent: false,
+                offer_cookie_fallback,
             });
         });
+    }
+
+    fn prompt_browser_cookie_fallback(&self, endpoint: Endpoint, reason: &str) {
+        let winc = self.winc.clone();
+        let tx = self.ev_tx.clone();
+        let zh = self.is_zh_for(endpoint);
+        let title = if zh {
+            "浏览器自动登录未完成"
+        } else {
+            "Browser Auto-Login Did Not Complete"
+        };
+        let placeholder = reason.to_string();
+        let items = if zh {
+            vec![
+                (
+                    "📋 改用手动粘贴 Cookie 登录".to_string(),
+                    Some("直接粘贴浏览器中的 LEETCODE_SESSION / Cookie 完成登录".to_string()),
+                ),
+                ("关闭".to_string(), None),
+            ]
+        } else {
+            vec![
+                (
+                    "📋 Switch to Manual Cookie Paste".to_string(),
+                    Some("Paste LEETCODE_SESSION / Cookie directly to sign in".to_string()),
+                ),
+                ("Close".to_string(), None),
+            ]
+        };
+        tokio::spawn(async move {
+            if let Ok(Some(choice)) = winc.show_pick(title, &placeholder, items, 0).await {
+                let _ = tx.send(InternalEvent::BrowserFallbackChosen { endpoint, choice });
+            }
+        });
+    }
+
+    fn spawn_sync_active_editor(&mut self, only_when_panel_empty: bool) {
+        self.editor_sync_seq = self.editor_sync_seq.wrapping_add(1);
+        let seq = self.editor_sync_seq;
+        let expected_doc_id = self.active_doc_id;
+        let winc = self.winc.clone();
+        let tx = self.ev_tx.clone();
+        tokio::spawn(async move {
+            let res = winc.get_editor_snapshot().await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(InternalEvent::ActiveEditorSynced {
+                seq,
+                doc_id: expected_doc_id,
+                only_when_panel_empty,
+                result: res,
+            });
+        });
+    }
+
+    fn maybe_sync_panel_to_editor_meta(&mut self, meta: LcFileMeta) -> bool {
+        // Never silently switch sites when clicking a tab from another site.
+        if meta.endpoint != self.endpoint() {
+            return false;
+        }
+        let already_shown = self
+            .current_detail
+            .as_ref()
+            .map(|d| {
+                d.endpoint == meta.endpoint
+                    && d.frontend_id
+                        .trim()
+                        .eq_ignore_ascii_case(meta.frontend_id.trim())
+            })
+            .unwrap_or(false);
+        if !already_shown {
+            self.load_problem_from_meta(meta, None);
+            true
+        } else {
+            false
+        }
     }
 
     fn prompt_manual_cookie_input(&self, endpoint: Endpoint) {
@@ -2561,14 +2702,18 @@ impl App {
         });
     }
 
-    fn request_show_problem_panel(&self, focus: bool) {
+    fn request_show_page(&self, page: &'static str, focus: bool) {
         if !self.supported_requests.contains("winc/showPage") {
             return;
         }
         let winc = self.winc.clone();
         tokio::spawn(async move {
-            let _ = winc.show_page(PAGE_PROBLEM, focus).await;
+            let _ = winc.show_page(page, focus).await;
         });
+    }
+
+    fn request_show_problem_panel(&self, focus: bool) {
+        self.request_show_page(PAGE_PROBLEM, focus);
     }
 
     fn copy_url_with_feedback(&mut self, tag: &str, url: &str) {
@@ -2592,8 +2737,27 @@ impl App {
         open_existing: bool,
         then_judge: Option<PendingJudge>,
     ) {
+        self.select_problem_by_slug_with_lang(slug, then_code, open_existing, then_judge, None);
+    }
+
+    fn select_problem_by_slug_with_lang(
+        &mut self,
+        slug: &str,
+        then_code: bool,
+        open_existing: bool,
+        then_judge: Option<PendingJudge>,
+        preferred_lang: Option<String>,
+    ) {
         let ep = self.endpoint();
         self.detail_error = None;
+        if self
+            .pending_result_tab_slug
+            .as_ref()
+            .map(|(p_ep, p_slug)| *p_ep != ep || p_slug != slug)
+            .unwrap_or(false)
+        {
+            self.pending_result_tab_slug = None;
+        }
 
         self.prefs.recent_slugs.retain(|s| s != slug);
         self.prefs.recent_slugs.insert(0, slug.to_string());
@@ -2603,7 +2767,11 @@ impl App {
         }
 
         if let Some(cached) = self.detail_cache.get(&(ep, slug.to_string())).cloned() {
-            self.activate_problem_detail(cached.clone(), then_judge.is_some());
+            self.activate_problem_detail_with_lang(
+                cached.clone(),
+                then_judge.is_some(),
+                preferred_lang.as_deref(),
+            );
             if then_code {
                 self.start_coding_solution(cached.clone());
             } else if open_existing && then_judge.is_none() {
@@ -2637,12 +2805,23 @@ impl App {
                 then_code,
                 open_existing,
                 then_judge,
+                preferred_lang,
                 result: res,
             });
         });
     }
 
+    #[cfg(test)]
     fn activate_problem_detail(&mut self, detail: ProblemDetail, for_judge: bool) {
+        self.activate_problem_detail_with_lang(detail, for_judge, None);
+    }
+
+    fn activate_problem_detail_with_lang(
+        &mut self,
+        detail: ProblemDetail,
+        for_judge: bool,
+        lang_override: Option<&str>,
+    ) {
         let slug = detail.title_slug.clone();
         let switched_problem = self
             .current_detail
@@ -2661,6 +2840,14 @@ impl App {
                 != Some(&(detail.endpoint, detail.frontend_id.clone()))
             {
                 self.pending_open_problem = None;
+            }
+            if self
+                .cross_judge_notice
+                .as_ref()
+                .map(|n| n.endpoint == detail.endpoint && n.title_slug == slug)
+                .unwrap_or(false)
+            {
+                self.cross_judge_notice = None;
             }
         }
         let changed_solutions = self.solutions_for_slug.as_deref() != Some(slug.as_str());
@@ -2682,29 +2869,36 @@ impl App {
             self.solutions_error = None;
             self.solutions_for_slug = None;
         }
-        if switched_problem && !for_judge {
+        let open_result_tab = self
+            .pending_result_tab_slug
+            .as_ref()
+            .map(|(ep, s)| *ep == detail.endpoint && s == &slug)
+            .unwrap_or(false);
+        if open_result_tab {
+            self.pending_result_tab_slug = None;
+            self.active_problem_tab = 3;
+        } else if switched_problem && !for_judge {
             self.active_problem_tab = 0;
         }
 
-        let preferred_lang = if detail
-            .code_snippets
-            .iter()
-            .any(|s| s.lang_slug.eq_ignore_ascii_case(&self.selected_lang))
-        {
-            self.selected_lang.clone()
-        } else if detail
-            .code_snippets
-            .iter()
-            .any(|s| s.lang_slug.eq_ignore_ascii_case(&self.settings.default_language))
-        {
-            self.settings.default_language.clone()
-        } else {
-            detail
-                .code_snippets
-                .first()
-                .map(|s| s.lang_slug.clone())
-                .unwrap_or_else(|| self.settings.default_language.clone())
-        };
+        // Resolve language strictly from:
+        // 1. Explicit per-problem override (e.g. active `@lc` file language),
+        // 2. Same problem's currently chosen dropdown language (when re-activating the same problem),
+        // 3. User's configured `defaultLanguage` (always respected on every newly opened problem),
+        // 4. First available snippet as a per-problem fallback (never mutating `default_language`).
+        let preferred_lang = lang_override
+            .and_then(|ov| match_snippet_lang(&detail.code_snippets, ov))
+            .or_else(|| {
+                if !switched_problem {
+                    match_snippet_lang(&detail.code_snippets, &self.selected_lang)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| match_snippet_lang(&detail.code_snippets, &self.settings.default_language))
+            .or_else(|| detail.code_snippets.first().map(|s| s.lang_slug.as_str()))
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| self.settings.default_language.clone());
         self.selected_lang = preferred_lang;
 
         let tc = self
@@ -2771,14 +2965,11 @@ impl App {
             .ok()
             .and_then(|s| parse_lc_file(&s));
         if let Some(ref m) = meta {
-            if detail
-                .code_snippets
-                .iter()
-                .any(|s| s.lang_slug.eq_ignore_ascii_case(&m.lang))
-                && !self.selected_lang.eq_ignore_ascii_case(&m.lang)
-            {
-                self.selected_lang = m.lang.clone();
-                self.render_problem_panel();
+            if let Some(matched) = match_snippet_lang(&detail.code_snippets, &m.lang) {
+                if !self.selected_lang.eq_ignore_ascii_case(matched) {
+                    self.selected_lang = matched.to_string();
+                    self.render_problem_panel();
+                }
             }
         }
         let jump_line = meta.and_then(|m| m.code_start_line).map(|l| l + 1);
@@ -2806,6 +2997,7 @@ impl App {
     fn start_coding_solution(&mut self, detail: ProblemDetail) {
         if let Some(ws_path) = self.needs_workspace_folder_guidance() {
             let cn = self.is_zh();
+            let has_lc_root = workspace_has_root_lc_file(&ws_path);
             let ws_name = ws_path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -2815,7 +3007,13 @@ impl App {
             } else {
                 "Choose Solutions Folder"
             };
-            let placeholder = if cn {
+            let placeholder = if has_lc_root {
+                if cn {
+                    "检测到当前目录含 @lc 文件，请先确认是否将此目录设为刷题目录（将写入 .winc-lc 与语言配置）"
+                } else {
+                    "Found an @lc file in this folder; confirm whether to use it as a solutions folder (writes .winc-lc/LSP config) or use ~/.winc-leetcode"
+                }
+            } else if cn {
                 "首次开始答题，请选择解题文件保存位置（之后可在插件设置中修改）"
             } else {
                 "First time coding: choose where to save solution files (changeable in settings)"
@@ -3108,10 +3306,10 @@ impl App {
             self.report_editor_action_error(then_judge.is_some(), msg);
             return;
         }
-        self.selected_lang = meta.lang.clone();
+        let meta_lang = Some(normalize_lang_slug(&meta.lang));
 
         if let Some(slug) = meta.slug {
-            self.select_problem_by_slug(&slug, false, false, then_judge);
+            self.select_problem_by_slug_with_lang(&slug, false, false, then_judge, meta_lang);
             return;
         }
         if let Some(found) = self
@@ -3120,7 +3318,7 @@ impl App {
             .find(|p| p.frontend_id.eq_ignore_ascii_case(&meta.frontend_id))
             .map(|p| p.title_slug.clone())
         {
-            self.select_problem_by_slug(&found, false, false, then_judge);
+            self.select_problem_by_slug_with_lang(&found, false, false, then_judge, meta_lang);
             return;
         }
 
@@ -3143,6 +3341,7 @@ impl App {
                 gen,
                 frontend_id: fid,
                 then_judge,
+                preferred_lang: meta_lang,
                 result: res,
             });
         });
@@ -3165,13 +3364,24 @@ impl App {
 
         self.judging = true;
         self.detail_error = None;
+        self.cross_judge_notice = None;
         self.judge_seq = self.judge_seq.wrapping_add(1);
         let seq = self.judge_seq;
         self.judge_results.remove(&key);
         self.judge_errors.remove(&key);
+        let prob_title = detail.display_title_for(zh).to_string();
+        let same_as_panel = self.active_problem_key().as_ref() == Some(&key);
+        self.judge_target_meta = Some(JudgeTargetMeta {
+            endpoint: detail.endpoint,
+            title_slug: detail.title_slug.clone(),
+            frontend_id: detail.frontend_id.clone(),
+            title: prob_title.clone(),
+            is_submit: pj.is_submit,
+        });
         self.judge_target = Some(key);
-        self.active_problem_tab = 3; // Tab 3 = Judge Result
-        let prob_title = detail.display_title_for(zh);
+        if same_as_panel {
+            self.active_problem_tab = 3; // Tab 3 = Judge Result
+        }
         self.judge_status_text = Some(if pj.is_submit {
             if zh {
                 format!(
@@ -3475,6 +3685,7 @@ impl App {
                                 endpoint,
                                 result: res,
                                 silent: !from_settings_change,
+                                offer_cookie_fallback: false,
                             });
                         });
                     }
@@ -3505,6 +3716,7 @@ impl App {
                         endpoint,
                         result: res,
                         silent: false,
+                        offer_cookie_fallback: false,
                     });
                 });
             }
@@ -3512,6 +3724,7 @@ impl App {
                 endpoint,
                 result,
                 silent,
+                offer_cookie_fallback,
             } => {
                 self.signing_in = false;
                 match result {
@@ -3540,11 +3753,55 @@ impl App {
                     Err(err) => {
                         self.info_banner = None;
                         if !silent && endpoint == self.endpoint() {
-                            self.catalog_error = Some(err);
+                            self.catalog_error = Some(err.clone());
+                            if offer_cookie_fallback {
+                                self.prompt_browser_cookie_fallback(endpoint, &err);
+                            }
                         }
                         self.update_explorer_badge();
                         self.render_all_open_pages();
                     }
+                }
+            }
+            InternalEvent::BrowserFallbackChosen { endpoint, choice } => {
+                if choice == 0 && endpoint == self.endpoint() {
+                    self.prompt_manual_cookie_input(endpoint);
+                }
+            }
+            InternalEvent::ActiveEditorSynced {
+                seq,
+                doc_id,
+                only_when_panel_empty,
+                result,
+            } => {
+                if seq != self.editor_sync_seq {
+                    return;
+                }
+                if doc_id.is_some() && self.active_doc_id != doc_id {
+                    return;
+                }
+                let mut triggered_load = false;
+                match result {
+                    Ok(Some((fetched_doc_id, text))) => {
+                        self.active_doc_id = Some(fetched_doc_id);
+                        if let Some(meta) = parse_lc_file(&text) {
+                            self.active_editor_meta = Some((fetched_doc_id, meta.clone()));
+                            let should_load = !only_when_panel_empty
+                                || (self.current_detail.is_none() && self.loading_slug.is_none());
+                            if self.open_pages.contains(PAGE_PROBLEM) && should_load {
+                                triggered_load = self.maybe_sync_panel_to_editor_meta(meta);
+                            }
+                        } else {
+                            self.active_editor_meta = None;
+                        }
+                    }
+                    Ok(None) => {
+                        self.active_editor_meta = None;
+                    }
+                    Err(_) => {}
+                }
+                if !triggered_load && self.open_pages.contains(PAGE_PROBLEM) {
+                    self.render_problem_panel();
                 }
             }
             InternalEvent::CatalogBatchLoaded {
@@ -4261,6 +4518,7 @@ impl App {
                 then_code,
                 open_existing,
                 then_judge,
+                preferred_lang,
                 result,
             } => {
                 if gen != self.endpoint_gen || endpoint != self.endpoint() {
@@ -4270,7 +4528,11 @@ impl App {
                 match result {
                     Ok(detail) => {
                         self.detail_cache.insert((endpoint, slug), detail.clone());
-                        self.activate_problem_detail(detail.clone(), then_judge.is_some());
+                        self.activate_problem_detail_with_lang(
+                            detail.clone(),
+                            then_judge.is_some(),
+                            preferred_lang.as_deref(),
+                        );
                         if then_code {
                             self.start_coding_solution(detail.clone());
                         } else if open_existing && then_judge.is_none() {
@@ -4434,6 +4696,7 @@ impl App {
                 gen,
                 frontend_id,
                 then_judge,
+                preferred_lang,
                 result,
             } => {
                 if gen != self.endpoint_gen || endpoint != self.endpoint() {
@@ -4442,7 +4705,13 @@ impl App {
                 self.loading_slug = None;
                 match result {
                     Ok(Some(slug)) => {
-                        self.select_problem_by_slug(&slug, false, false, then_judge);
+                        self.select_problem_by_slug_with_lang(
+                            &slug,
+                            false,
+                            false,
+                            then_judge,
+                            preferred_lang,
+                        );
                     }
                     Ok(None) => {
                         let msg = if self.is_zh() {
@@ -4595,6 +4864,7 @@ impl App {
                 self.judging = false;
                 self.judge_status_text = None;
                 let target = self.judge_target.take();
+                let target_meta = self.judge_target_meta.take();
                 match result {
                     Ok(res) => {
                         let ep = target
@@ -4628,9 +4898,47 @@ impl App {
                         }
 
                         let key = (ep, res.problem_slug.clone());
+                        let is_same_panel = self.active_problem_key().as_ref() == Some(&key);
+                        let zh = self.is_zh();
+                        let summary = if accepted {
+                            if zh {
+                                format!("通过 ({})", res.status_msg)
+                            } else {
+                                res.status_msg.clone()
+                            }
+                        } else if zh {
+                            format!("未通过 ({})", res.status_msg)
+                        } else {
+                            format!("Failed ({})", res.status_msg)
+                        };
+                        let (fid, title) = target_meta
+                            .as_ref()
+                            .map(|m| (m.frontend_id.clone(), m.title.clone()))
+                            .unwrap_or_else(|| (res.problem_id.clone(), res.problem_title.clone()));
+                        let is_submit = res.is_submit;
+                        let slug = res.problem_slug.clone();
+
                         self.judge_errors.remove(&key);
                         self.judge_results.insert(key, res);
-                        self.active_problem_tab = 3; // Tab 3 = Judge Result
+
+                        if is_same_panel {
+                            self.cross_judge_notice = None;
+                            self.detail_error = None;
+                            self.active_problem_tab = 3; // Tab 3 = Judge Result
+                        } else if ep == self.endpoint() {
+                            // Never switch another problem's panel to Tab 3 (which would show
+                            // that other problem's old Accepted result as if it were this result).
+                            self.cross_judge_notice = Some(CrossProblemJudgeNotice {
+                                endpoint: ep,
+                                title_slug: slug,
+                                frontend_id: fid,
+                                title,
+                                is_submit,
+                                accepted,
+                                is_error: false,
+                                summary,
+                            });
+                        }
                     }
                     Err(err) => {
                         let msg = if self.is_zh() {
@@ -4638,7 +4946,7 @@ impl App {
                         } else {
                             format!("Judge failed: {err}")
                         };
-                        self.record_panel_judge_error(target, msg);
+                        self.record_panel_judge_error_with_meta(target, target_meta, msg);
                     }
                 }
                 self.update_explorer_badge();
@@ -4762,6 +5070,11 @@ impl App {
     }
 
     fn active_editor_same_site_meta(&self) -> Option<LcFileMeta> {
+        if let Some((meta_doc_id, meta)) = &self.active_editor_meta {
+            if self.active_doc_id.is_none() || self.active_doc_id == Some(*meta_doc_id) {
+                return (meta.endpoint == self.endpoint()).then_some(meta.clone());
+            }
+        }
         let doc_id = self.active_doc_id?;
         let meta = self.tracked_docs.get(&doc_id)?.lc_meta.clone()?;
         (meta.endpoint == self.endpoint()).then_some(meta)
@@ -4802,22 +5115,49 @@ impl App {
     }
 
     fn record_panel_judge_error(&mut self, target: Option<(Endpoint, String)>, msg: String) {
+        self.record_panel_judge_error_with_meta(target, None, msg);
+    }
+
+    fn record_panel_judge_error_with_meta(
+        &mut self,
+        target: Option<(Endpoint, String)>,
+        target_meta: Option<JudgeTargetMeta>,
+        msg: String,
+    ) {
         let active_key = self.active_problem_key();
         if let Some(key) = target {
             self.judge_results.remove(&key);
             self.judge_errors.insert(key.clone(), msg.clone());
-            self.active_problem_tab = 3;
             if active_key.as_ref() == Some(&key) {
+                self.cross_judge_notice = None;
                 self.detail_error = None;
-            } else {
-                // Target problem is not currently shown in the panel (e.g., panel shows A
-                // with an old Accepted while loading/judging B failed): show the error
-                // immediately so it is never hidden behind A.
+                self.active_problem_tab = 3;
+            } else if self.current_detail.is_some() {
+                // Target problem B failed while the panel is displaying problem A:
+                // NEVER switch A's panel to Tab 3 (which may still show A's Accepted).
+                if let Some(meta) = target_meta {
+                    if meta.endpoint == self.endpoint() {
+                        self.cross_judge_notice = Some(CrossProblemJudgeNotice {
+                            endpoint: meta.endpoint,
+                            title_slug: meta.title_slug,
+                            frontend_id: meta.frontend_id,
+                            title: meta.title,
+                            is_submit: meta.is_submit,
+                            accepted: false,
+                            is_error: true,
+                            summary: msg,
+                        });
+                    }
+                } else if key.0 == self.endpoint() {
+                    self.detail_error = Some(msg);
+                }
+            } else if key.0 == self.endpoint() {
                 self.detail_error = Some(msg);
             }
         } else if let Some(key) = active_key {
             self.judge_results.remove(&key);
             self.judge_errors.insert(key, msg);
+            self.cross_judge_notice = None;
             self.detail_error = None;
             self.active_problem_tab = 3;
         } else {
@@ -4942,6 +5282,7 @@ impl App {
             sol_carousel_idx: &self.sol_carousel_idx,
             is_random_picked,
             active_editor_problem_id: active_editor_fid.as_deref(),
+            cross_judge_notice: self.cross_judge_notice.as_ref(),
             image_keys: &self.image_keys,
             copied_tag: self.copied_tag.as_deref(),
         };
@@ -5564,6 +5905,27 @@ mod tests {
         let (client, _rx) = WincClient::new_test();
         let mut app = App::new(client).unwrap();
         let key = (Endpoint::Cn, "two-sum".to_string());
+        app.current_detail = Some(ProblemDetail {
+            question_id: "1".into(),
+            frontend_id: "1".into(),
+            title: "Two Sum".into(),
+            translated_title: Some("两数之和".into()),
+            title_slug: "two-sum".into(),
+            difficulty: Difficulty::Easy,
+            content: None,
+            translated_content: None,
+            sample_test_case: String::new(),
+            example_testcases: String::new(),
+            code_snippets: vec![],
+            hints: vec![],
+            topic_tags: vec![],
+            likes: 0,
+            dislikes: 0,
+            ac_rate_text: "50.0%".into(),
+            total_accepted: String::new(),
+            total_submission: String::new(),
+            endpoint: Endpoint::Cn,
+        });
         app.judge_results.insert(
             key.clone(),
             JudgeResult {
@@ -5803,6 +6165,7 @@ mod tests {
                 code: "class Solution {};".to_string(),
                 custom_input: None,
             }),
+            preferred_lang: None,
             result: Err("network timeout".to_string()),
         });
         // Error MUST be surfaced visibly via detail_error (never hidden behind A's Accepted).
@@ -5975,5 +6338,403 @@ mod tests {
             }
         }
         assert!(saw_clean_render);
+    }
+
+    #[tokio::test]
+    async fn default_language_is_normalized_preserved_across_problems_and_resets_when_omitted() {
+        let (winc, _rx) = WincClient::new_test();
+        let mut app = App::new(winc).unwrap();
+
+        // Initialize with alias "Go" -> normalized to "golang"
+        app.handle_winc_message(IncomingMessage {
+            id: None,
+            method: "winc/initialize".to_string(),
+            params: serde_json::json!({
+                "settings": { "defaultLanguage": "Go" }
+            }),
+        });
+        assert_eq!(app.settings.default_language, "golang");
+        assert_eq!(app.selected_lang, "golang");
+
+        let make_detail = |fid: &str, slug: &str, langs: &[(&str, &str)]| ProblemDetail {
+            question_id: fid.to_string(),
+            frontend_id: fid.to_string(),
+            title: slug.to_string(),
+            translated_title: None,
+            title_slug: slug.to_string(),
+            difficulty: Difficulty::Easy,
+            content: Some("<p>desc</p>".to_string()),
+            translated_content: None,
+            sample_test_case: String::new(),
+            example_testcases: String::new(),
+            code_snippets: langs
+                .iter()
+                .map(|(l, s)| crate::models::CodeSnippet {
+                    lang: (*l).to_string(),
+                    lang_slug: (*s).to_string(),
+                    code: String::new(),
+                })
+                .collect(),
+            hints: vec![],
+            topic_tags: vec![],
+            likes: 0,
+            dislikes: 0,
+            ac_rate_text: String::new(),
+            total_accepted: String::new(),
+            total_submission: String::new(),
+            endpoint: Endpoint::Cn,
+        };
+
+        let algo_langs = &[("C++", "cpp"), ("Python3", "python3"), ("Go", "golang")];
+        let sql_langs = &[("MySQL", "mysql")];
+
+        // 1. First algorithm problem selects Go ("golang"), NOT Python3 or C++
+        app.activate_problem_detail(make_detail("1", "two-sum", algo_langs), false);
+        assert_eq!(app.selected_lang, "golang");
+
+        // 2. Opening a SQL-only problem falls back temporarily to MySQL without polluting defaultLanguage
+        app.activate_problem_detail(make_detail("175", "combine-two-tables", sql_langs), false);
+        assert_eq!(app.selected_lang, "mysql");
+
+        // 3. Next algorithm problem cleanly restores Go ("golang")
+        app.activate_problem_detail(make_detail("2", "add-two-numbers", algo_langs), false);
+        assert_eq!(app.selected_lang, "golang");
+
+        // 4. Opening a problem via an existing `@lc lang=python3` file overrides only that problem
+        app.activate_problem_detail_with_lang(
+            make_detail("3", "longest-substring", algo_langs),
+            false,
+            Some("python3"),
+        );
+        assert_eq!(app.selected_lang, "python3");
+        app.activate_problem_detail(make_detail("4", "median-arrays", algo_langs), false);
+        assert_eq!(app.selected_lang, "golang");
+
+        // 5. Omitting defaultLanguage in settingsChanged resets cleanly back to default "cpp"
+        //    AND changing unrelated settings must preserve sidebar quick-toggled endpoint_override.
+        app.settings.endpoint = Endpoint::Com;
+        app.prefs.endpoint_override = Some(Endpoint::Com);
+        app.handle_winc_message(IncomingMessage {
+            id: None,
+            method: "winc/settingsChanged".to_string(),
+            params: serde_json::json!({ "settings": {} }),
+        });
+        assert_eq!(app.settings.default_language, "cpp");
+        assert_eq!(app.selected_lang, "cpp");
+        assert_eq!(app.endpoint(), Endpoint::Com);
+
+        // Explicitly changing endpoint in Settings overrides the quick-toggle cleanly.
+        app.handle_winc_message(IncomingMessage {
+            id: None,
+            method: "winc/settingsChanged".to_string(),
+            params: serde_json::json!({ "settings": { "endpoint": "leetcode" } }),
+        });
+        assert_eq!(app.endpoint(), Endpoint::Com);
+        assert!(app.prefs.endpoint_override.is_none());
+    }
+
+    #[tokio::test]
+    async fn cross_problem_judge_failure_does_not_switch_other_problem_to_accepted_tab() {
+        let (winc, mut rx) = WincClient::new_test();
+        let mut app = App::new(winc).unwrap();
+        app.settings.endpoint = Endpoint::Cn;
+        app.open_pages.insert(PAGE_PROBLEM.to_string());
+
+        let make_detail = |fid: &str, slug: &str| ProblemDetail {
+            question_id: fid.to_string(),
+            frontend_id: fid.to_string(),
+            title: slug.to_string(),
+            translated_title: None,
+            title_slug: slug.to_string(),
+            difficulty: Difficulty::Medium,
+            content: Some("<p>desc</p>".to_string()),
+            translated_content: None,
+            sample_test_case: String::new(),
+            example_testcases: String::new(),
+            code_snippets: vec![],
+            hints: vec![],
+            topic_tags: vec![],
+            likes: 0,
+            dislikes: 0,
+            ac_rate_text: String::new(),
+            total_accepted: String::new(),
+            total_submission: String::new(),
+            endpoint: Endpoint::Cn,
+        };
+
+        let detail_a = make_detail("1", "two-sum");
+        let detail_b = make_detail("2", "add-two-numbers");
+        app.detail_cache
+            .insert((Endpoint::Cn, detail_a.title_slug.clone()), detail_a.clone());
+        app.detail_cache
+            .insert((Endpoint::Cn, detail_b.title_slug.clone()), detail_b.clone());
+
+        // Problem A has an old Accepted result, and user is currently reading A's Tab 0 (Description).
+        app.activate_problem_detail(detail_a.clone(), false);
+        app.judge_results.insert(
+            (Endpoint::Cn, "two-sum".to_string()),
+            JudgeResult {
+                is_submit: true,
+                problem_id: "1".to_string(),
+                problem_slug: "two-sum".to_string(),
+                problem_title: "two-sum".to_string(),
+                lang: "golang".to_string(),
+                state: "SUCCESS".to_string(),
+                status_code: 10,
+                status_msg: "Accepted".to_string(),
+                run_success: true,
+                correct_answer: Some(true),
+                status_runtime: "0 ms".to_string(),
+                runtime_percentile: None,
+                status_memory: "4 MB".to_string(),
+                memory_percentile: None,
+                total_correct: Some(10),
+                total_testcases: Some(10),
+                compile_error: None,
+                full_compile_error: None,
+                runtime_error: None,
+                full_runtime_error: None,
+                last_testcase: None,
+                input_formatted: None,
+                code_output: Vec::new(),
+                expected_output: Vec::new(),
+                std_output: Vec::new(),
+                submission_id: Some("100".to_string()),
+                timestamp: "10:00:00".to_string(),
+            },
+        );
+        app.active_problem_tab = 0;
+
+        // Problem B finishes with Wrong Answer while A is open in the panel.
+        app.judge_seq = 5;
+        app.judge_target = Some((Endpoint::Cn, "add-two-numbers".to_string()));
+        app.judge_target_meta = Some(JudgeTargetMeta {
+            endpoint: Endpoint::Cn,
+            title_slug: "add-two-numbers".to_string(),
+            frontend_id: "2".to_string(),
+            title: "两数相加".to_string(),
+            is_submit: true,
+        });
+        while rx.try_recv().is_ok() {}
+        app.handle_internal_event(InternalEvent::JudgeFinished {
+            seq: 5,
+            result: Ok(JudgeResult {
+                is_submit: true,
+                problem_id: "2".to_string(),
+                problem_slug: "add-two-numbers".to_string(),
+                problem_title: "两数相加".to_string(),
+                lang: "golang".to_string(),
+                state: "SUCCESS".to_string(),
+                status_code: 11,
+                status_msg: "Wrong Answer".to_string(),
+                run_success: true,
+                correct_answer: Some(false),
+                status_runtime: "0 ms".to_string(),
+                runtime_percentile: None,
+                status_memory: "4 MB".to_string(),
+                memory_percentile: None,
+                total_correct: Some(3),
+                total_testcases: Some(10),
+                compile_error: None,
+                full_compile_error: None,
+                runtime_error: None,
+                full_runtime_error: None,
+                last_testcase: Some("[1]\n[2]".to_string()),
+                input_formatted: None,
+                code_output: Vec::new(),
+                expected_output: Vec::new(),
+                std_output: Vec::new(),
+                submission_id: Some("101".to_string()),
+                timestamp: "10:01:00".to_string(),
+            }),
+        });
+
+        // Must NOT switch A's panel to Tab 3 (where A's old Accepted lives).
+        assert_eq!(app.active_problem_tab, 0);
+        assert_eq!(
+            app.current_detail.as_ref().map(|d| d.title_slug.as_str()),
+            Some("two-sum")
+        );
+        let notice = app.cross_judge_notice.as_ref().expect("cross-problem notice");
+        assert_eq!(notice.title_slug, "add-two-numbers");
+        assert!(!notice.accepted);
+        let mut saw_notice_button = false;
+        while let Ok(raw) = rx.try_recv() {
+            if raw.contains("\"winc/render\"") && raw.contains("btn_open_cross_judge") {
+                saw_notice_button = true;
+            }
+        }
+        assert!(saw_notice_button);
+
+        // Clicking "View #2 Result" switches to B and opens Tab 3 (B's Wrong Answer).
+        app.handle_click(&serde_json::json!({ "id": "btn_open_cross_judge" }));
+        assert_eq!(
+            app.current_detail.as_ref().map(|d| d.title_slug.as_str()),
+            Some("add-two-numbers")
+        );
+        assert_eq!(app.active_problem_tab, 3);
+        assert!(app.cross_judge_notice.is_none());
+
+        // Switch back to A (Tab 0) and simulate a network error while judging B.
+        app.activate_problem_detail(detail_a.clone(), false);
+        assert_eq!(app.active_problem_tab, 0);
+        app.judge_seq = 6;
+        app.judge_target = Some((Endpoint::Cn, "add-two-numbers".to_string()));
+        app.judge_target_meta = Some(JudgeTargetMeta {
+            endpoint: Endpoint::Cn,
+            title_slug: "add-two-numbers".to_string(),
+            frontend_id: "2".to_string(),
+            title: "两数相加".to_string(),
+            is_submit: false,
+        });
+        app.handle_internal_event(InternalEvent::JudgeFinished {
+            seq: 6,
+            result: Err("HTTP 500".to_string()),
+        });
+        assert_eq!(app.active_problem_tab, 0);
+        assert!(app
+            .cross_judge_notice
+            .as_ref()
+            .is_some_and(|n| n.is_error && !n.is_submit));
+
+        // Even if B is NOT cached, clicking "View #2 Result" must NOT flip A to Tab 3
+        // while B loads, and must land on Tab 3 once B's DetailLoaded arrives.
+        app.detail_cache
+            .remove(&(Endpoint::Cn, "add-two-numbers".to_string()));
+        app.handle_click(&serde_json::json!({ "id": "btn_open_cross_judge" }));
+        assert_eq!(app.active_problem_tab, 0);
+        assert_eq!(
+            app.current_detail.as_ref().map(|d| d.title_slug.as_str()),
+            Some("two-sum")
+        );
+        app.handle_internal_event(InternalEvent::DetailLoaded {
+            endpoint: Endpoint::Cn,
+            gen: app.endpoint_gen,
+            slug: "add-two-numbers".to_string(),
+            then_code: false,
+            open_existing: false,
+            then_judge: None,
+            preferred_lang: None,
+            result: Ok(detail_b),
+        });
+        assert_eq!(
+            app.current_detail.as_ref().map(|d| d.title_slug.as_str()),
+            Some("add-two-numbers")
+        );
+        assert_eq!(app.active_problem_tab, 3);
+    }
+
+    #[tokio::test]
+    async fn opening_lc_file_in_ordinary_project_writes_nothing_and_requires_confirmation() {
+        let dir = std::env::temp_dir().join(format!("winc_lc_no_silent_write_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lc_file = dir.join("1.two-sum.go");
+        fs::write(
+            &lc_file,
+            "// @lc app=leetcode.cn id=1 lang=go\npackage leetcode\n",
+        )
+        .unwrap();
+
+        let (winc, mut rx) = WincClient::new_test();
+        let mut app = App::new(winc).unwrap();
+        app.workspace_path = Some(dir.to_string_lossy().to_string());
+        app.prefs.default_dir_confirmed = false;
+        app.settings.workspace_folder.clear();
+
+        // Opening the `@lc` file must NEVER create `.winc-lc`, `go.mod`, `.clangd`, or `tsconfig.json`.
+        app.handle_winc_message(IncomingMessage {
+            id: None,
+            method: "winc/documentOpened".to_string(),
+            params: serde_json::json!({
+                "document": 7,
+                "path": lc_file.to_string_lossy().to_string(),
+                "text": "// @lc app=leetcode.cn id=1 lang=go\npackage leetcode\n"
+            }),
+        });
+        assert!(!dir.join(".winc-lc").exists());
+        assert!(!dir.join("go.mod").exists());
+        assert!(!dir.join(".clangd").exists());
+        assert!(!dir.join("tsconfig.json").exists());
+
+        // Clicking Code Now in a folder recognized only by a root `@lc` file MUST still ask first.
+        assert_eq!(app.needs_workspace_folder_guidance(), Some(dir.clone()));
+
+        // On-demand `winc/getEditor` sync updates active_editor_meta with normalized lang,
+        // and `only_when_panel_empty = true` (from pageOpened) never hijacks an already-selected problem.
+        app.open_pages.insert(PAGE_PROBLEM.to_string());
+        app.current_detail = Some(ProblemDetail {
+            question_id: "1".into(),
+            frontend_id: "1".into(),
+            title: "Two Sum".into(),
+            translated_title: None,
+            title_slug: "two-sum".into(),
+            difficulty: Difficulty::Easy,
+            content: None,
+            translated_content: None,
+            sample_test_case: String::new(),
+            example_testcases: String::new(),
+            code_snippets: vec![],
+            hints: vec![],
+            topic_tags: vec![],
+            likes: 0,
+            dislikes: 0,
+            ac_rate_text: String::new(),
+            total_accepted: String::new(),
+            total_submission: String::new(),
+            endpoint: Endpoint::Cn,
+        });
+        app.active_doc_id = Some(9);
+        app.editor_sync_seq = 1;
+        app.handle_internal_event(InternalEvent::ActiveEditorSynced {
+            seq: 1,
+            doc_id: Some(9),
+            only_when_panel_empty: true,
+            result: Ok(Some((
+                9,
+                "// @lc app=leetcode.cn id=98 lang=Go\npackage leetcode\n".to_string(),
+            ))),
+        });
+        let meta = app.active_editor_same_site_meta().expect("synced meta");
+        assert_eq!(meta.frontend_id, "98");
+        assert_eq!(meta.lang, "golang");
+        assert_eq!(
+            app.current_detail.as_ref().map(|d| d.title_slug.as_str()),
+            Some("two-sum")
+        );
+        assert!(app.loading_slug.is_none());
+
+        // Browser capture failure offers a 1-click manual Cookie fallback picker; cancel does not.
+        while rx.try_recv().is_ok() {}
+        app.handle_internal_event(InternalEvent::SessionVerified {
+            endpoint: Endpoint::Cn,
+            result: Err("cancelled".to_string()),
+            silent: false,
+            offer_cookie_fallback: false,
+        });
+        tokio::task::yield_now().await;
+        let mut saw_pick = false;
+        while let Ok(raw) = rx.try_recv() {
+            if raw.contains("winc/showPick") {
+                saw_pick = true;
+            }
+        }
+        assert!(!saw_pick);
+
+        app.handle_internal_event(InternalEvent::SessionVerified {
+            endpoint: Endpoint::Cn,
+            result: Err("CDP timeout".to_string()),
+            silent: false,
+            offer_cookie_fallback: true,
+        });
+        tokio::task::yield_now().await;
+        while let Ok(raw) = rx.try_recv() {
+            if raw.contains("winc/showPick") {
+                saw_pick = true;
+            }
+        }
+        assert!(saw_pick);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

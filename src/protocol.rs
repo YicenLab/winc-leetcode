@@ -291,23 +291,30 @@ impl WincClient {
         Ok(())
     }
 
-    /// Fetches the active editor's full document text, or `None` if no text editor is active.
-    pub async fn get_editor_text(&self) -> Result<Option<String>> {
+    /// Fetches the active editor's document id and full text, or `None` if no text editor is active.
+    pub async fn get_editor_snapshot(&self) -> Result<Option<(i64, String)>> {
         let res = self
             .request("winc/getEditor", json!({ "text": true }), 10)
             .await?;
         if res.is_null() {
             return Ok(None);
         }
-        res.get("document")
+        let doc_id = res
+            .get("document")
             .and_then(|v| v.as_i64())
             .ok_or_else(|| anyhow!("Missing document id in winc/getEditor reply"))?;
-        Ok(Some(
+        Ok(Some((
+            doc_id,
             res.get("text")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
-        ))
+        )))
+    }
+
+    /// Fetches the active editor's full document text, or `None` if no text editor is active.
+    pub async fn get_editor_text(&self) -> Result<Option<String>> {
+        Ok(self.get_editor_snapshot().await?.map(|(_, text)| text))
     }
 
     pub async fn get_secret(&self, key: &str) -> Result<Option<String>> {

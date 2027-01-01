@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::html2md::html_to_markdown;
-use crate::models::{Endpoint, LcFileMeta, ProblemDetail};
+use crate::models::{CodeSnippet, Endpoint, LcFileMeta, ProblemDetail};
 
 #[derive(Debug, Clone, Copy)]
 pub struct LangInfo {
@@ -37,15 +37,74 @@ pub const LANGUAGES: &[LangInfo] = &[
     LangInfo { slug: "mssql", ext: "sql", line_comment: "--", block_start: "--", block_mid: "-- ", block_end: "--" },
     LangInfo { slug: "oraclesql", ext: "sql", line_comment: "--", block_start: "--", block_mid: "-- ", block_end: "--" },
     LangInfo { slug: "postgresql", ext: "sql", line_comment: "--", block_start: "--", block_mid: "-- ", block_end: "--" },
+    LangInfo { slug: "pythondata", ext: "py", line_comment: "#", block_start: "#", block_mid: "# ", block_end: "#" },
     LangInfo { slug: "bash", ext: "sh", line_comment: "#", block_start: "#", block_mid: "# ", block_end: "#" },
+    LangInfo { slug: "elixir", ext: "ex", line_comment: "#", block_start: "#", block_mid: "# ", block_end: "#" },
+    LangInfo { slug: "erlang", ext: "erl", line_comment: "%", block_start: "%", block_mid: "% ", block_end: "%" },
+    LangInfo { slug: "racket", ext: "rkt", line_comment: ";", block_start: ";", block_mid: "; ", block_end: ";" },
+    LangInfo { slug: "cangjie", ext: "cj", line_comment: "//", block_start: "/*", block_mid: " * ", block_end: " */" },
 ];
 
+/// Normalizes language display names, file extensions, and common aliases to canonical LeetCode `langSlug`.
+pub fn normalize_lang_slug(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "go" | "golang" => "golang".to_string(),
+        "c++" | "cpp" | "cc" | "cxx" => "cpp".to_string(),
+        "c#" | "cs" | "csharp" => "csharp".to_string(),
+        "js" | "javascript" | "node" | "nodejs" => "javascript".to_string(),
+        "ts" | "typescript" => "typescript".to_string(),
+        "py" | "py3" | "python3" => "python3".to_string(),
+        "python" => "python".to_string(),
+        "pandas" | "pythondata" => "pythondata".to_string(),
+        "rs" | "rust" => "rust".to_string(),
+        "kt" | "kotlin" => "kotlin".to_string(),
+        "rb" | "ruby" => "ruby".to_string(),
+        "sh" | "bash" | "shell" => "bash".to_string(),
+        "sql" | "mysql" => "mysql".to_string(),
+        "postgres" | "postgresql" | "pgsql" => "postgresql".to_string(),
+        "oracle" | "oraclesql" => "oraclesql".to_string(),
+        "mssql" | "sqlserver" | "ms sql server" => "mssql".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Finds the canonical `lang_slug` in `snippets` matching `desired` (accepting aliases & display names).
+pub fn match_snippet_lang<'a>(snippets: &'a [CodeSnippet], desired: &str) -> Option<&'a str> {
+    let norm = normalize_lang_slug(desired);
+    if norm.is_empty() {
+        return None;
+    }
+    if let Some(s) = snippets
+        .iter()
+        .find(|s| s.lang_slug.eq_ignore_ascii_case(&norm) || normalize_lang_slug(&s.lang) == norm)
+    {
+        return Some(s.lang_slug.as_str());
+    }
+    if norm == "python" {
+        if let Some(s) = snippets
+            .iter()
+            .find(|s| s.lang_slug.eq_ignore_ascii_case("python3"))
+        {
+            return Some(s.lang_slug.as_str());
+        }
+    } else if norm == "python3" {
+        if let Some(s) = snippets
+            .iter()
+            .find(|s| s.lang_slug.eq_ignore_ascii_case("python"))
+        {
+            return Some(s.lang_slug.as_str());
+        }
+    }
+    None
+}
+
 pub fn lang_info(slug: &str) -> LangInfo {
-    let lower = slug.trim().to_ascii_lowercase();
+    let norm = normalize_lang_slug(slug);
     LANGUAGES
         .iter()
         .copied()
-        .find(|l| l.slug == lower)
+        .find(|l| l.slug == norm)
         .unwrap_or(LangInfo {
             slug: "cpp",
             ext: "txt",
@@ -628,7 +687,7 @@ pub fn ensure_lsp_workspace_files(base_dir: &Path, lang_slug: &str) {
     if !base_dir.exists() {
         return;
     }
-    match lang_slug.trim().to_ascii_lowercase().as_str() {
+    match normalize_lang_slug(lang_slug).as_str() {
         "cpp" | "c" => {
             if base_dir.join("CMakeLists.txt").exists()
                 || base_dir.join("compile_commands.json").exists()
@@ -709,7 +768,7 @@ CompileFlags:
 "#;
             write_or_upgrade_managed_file(&clangd_path, MANAGED_YAML_MARKER, clangd_yaml);
         }
-        "python3" | "python" => {
+        "python3" | "python" | "pythondata" => {
             // Never create pyrightconfig.json or ruff.toml in a project with pyproject.toml,
             // because both standalone files override [tool.pyright] and [tool.ruff] settings.
             if base_dir.join("pyproject.toml").exists() {
@@ -810,62 +869,6 @@ fn paths_equal_normalized(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn is_same_or_descendant_dir(dir: &Path, ancestor: &Path) -> bool {
-    let mut cur = Some(dir);
-    for _ in 0..=8 {
-        let Some(p) = cur else {
-            break;
-        };
-        if paths_equal_normalized(p, ancestor) {
-            return true;
-        }
-        cur = p.parent();
-    }
-    false
-}
-
-/// Resolves the solutions root directory for LSP configuration when opening an `@lc` file.
-/// Returns `Some(root)` ONLY when the file resides inside `configured_solutions_dir` (or an
-/// existing `.winc-lc/` solutions root), and `None` for files in unrelated projects so
-/// opening an `@lc` file elsewhere never creates config files in another project.
-pub fn resolve_lsp_workspace_root(
-    file_path: &Path,
-    configured_solutions_dir: &Path,
-) -> Option<PathBuf> {
-    let file_dir = file_path.parent()?;
-    if is_same_or_descendant_dir(file_dir, configured_solutions_dir) {
-        return Some(configured_solutions_dir.to_path_buf());
-    }
-    if let (Ok(c_dir), Ok(c_cfg)) = (file_dir.canonicalize(), configured_solutions_dir.canonicalize()) {
-        if c_dir.starts_with(&c_cfg) {
-            return Some(configured_solutions_dir.to_path_buf());
-        }
-    }
-    let mut cur = Some(file_dir);
-    for _ in 0..=4 {
-        let Some(dir) = cur else {
-            break;
-        };
-        if dir.join(LSP_HELPER_DIR).is_dir() {
-            return Some(dir.to_path_buf());
-        }
-        // Stop climbing once we hit an independent project root boundary.
-        if dir.join(".git").exists()
-            || dir.join("pyproject.toml").exists()
-            || dir.join("Cargo.toml").exists()
-            || dir.join("CMakeLists.txt").exists()
-            || dir.join("package.json").exists()
-            || dir.join("pom.xml").exists()
-            || dir.join("build.gradle").exists()
-            || dir.join("build.gradle.kts").exists()
-        {
-            break;
-        }
-        cur = dir.parent();
-    }
-    None
-}
-
 /// Ensures per-directory LSP helpers for languages whose tooling resolves sibling types
 /// per directory (Go packages and package-less Java files). Only runs when `file_dir` is a
 /// subdirectory of `root_dir`, and never overwrites user-customized files.
@@ -878,7 +881,7 @@ pub fn ensure_lsp_subdir_files(
     if !file_dir.is_dir() || paths_equal_normalized(root_dir, file_dir) {
         return;
     }
-    match lang_slug.trim().to_ascii_lowercase().as_str() {
+    match normalize_lang_slug(lang_slug).as_str() {
         "golang" => {
             let go_types = file_dir.join("leetcode_types.go");
             write_or_upgrade_managed_file(&go_types, MANAGED_CODE_MARKER, GO_LEETCODE_TYPES);
@@ -1101,7 +1104,7 @@ fn build_cpp_snippet_preamble(snippet: &str) -> String {
 fn build_lsp_file_preamble(lang_slug: &str, snippet: &str) -> String {
     match lang_slug.trim().to_ascii_lowercase().as_str() {
         "cpp" => build_cpp_snippet_preamble(snippet),
-        "python3" | "python" => {
+        "python3" | "python" | "pythondata" => {
             let mut pre = String::from("from _leetcode_prelude import *  # noqa: F401, F403, F405\n");
             if let Some(node_cls) = extract_commented_python_class(snippet, "Node") {
                 pre.push('\n');
@@ -1725,11 +1728,14 @@ pub fn generate_solution_content(
     show_comment_description: bool,
     lsp_friendly: bool,
 ) -> String {
-    let info = lang_info(lang_slug);
+    let resolved_lang = match_snippet_lang(&detail.code_snippets, lang_slug)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| normalize_lang_slug(lang_slug));
+    let info = lang_info(&resolved_lang);
     let snippet = detail
         .code_snippets
         .iter()
-        .find(|s| s.lang_slug.eq_ignore_ascii_case(lang_slug))
+        .find(|s| s.lang_slug.eq_ignore_ascii_case(&resolved_lang))
         .map(|s| s.code.as_str())
         .unwrap_or("// Code template unavailable for this language");
 
@@ -1741,7 +1747,7 @@ pub fn generate_solution_content(
         info.block_mid,
         detail.endpoint.app_tag(),
         detail.frontend_id,
-        lang_slug
+        resolved_lang
     ));
     out.push_str(&format!("{}@lc slug={}\n", info.block_mid, detail.title_slug));
     out.push_str(info.block_mid.trim_end());
@@ -1805,7 +1811,7 @@ pub fn parse_lc_file(text: &str) -> Option<LcFileMeta> {
             if let Some(caps) = header_re.captures(line) {
                 endpoint = Some(Endpoint::from_str_loose(&caps[1]));
                 frontend_id = Some(caps[2].trim().to_string());
-                lang = Some(caps[3].trim().to_string());
+                lang = Some(normalize_lang_slug(&caps[3]));
             }
         }
         if slug.is_none() {
@@ -2389,7 +2395,7 @@ int main() { return 0; }
     }
 
     #[test]
-    fn finds_existing_solution_recursively_and_resolves_lsp_root() {
+    fn finds_existing_solution_recursively_and_generates_subdir_helpers() {
         let dir = std::env::temp_dir().join(format!("winc_lc_sub_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("dp")).unwrap();
@@ -2451,36 +2457,6 @@ int main() { return 0; }
             Some(real_1.clone())
         );
 
-        // LSP root resolution keeps .clangd & .winc-lc at root, never duplicating in subdirs
-        assert_eq!(resolve_lsp_workspace_root(&nested_322, &dir), Some(dir.clone()));
-        assert_eq!(resolve_lsp_workspace_root(&real_1, &dir), Some(dir.clone()));
-
-        // Existing external solutions root marked by `.winc-lc/` still resolves to that root
-        let other_root = dir.join("external_lc");
-        let other_sub = other_root.join("0101-0200");
-        std::fs::create_dir_all(&other_sub).unwrap();
-        std::fs::create_dir_all(other_root.join(".winc-lc")).unwrap();
-        let other_file = other_sub.join("146.lru-缓存.cpp");
-        assert_eq!(
-            resolve_lsp_workspace_root(&other_file, &dir.join("unrelated_configured")),
-            Some(other_root)
-        );
-
-        // Unrelated external project (even with pyproject.toml, or nested under another folder) must return None
-        let unrelated_proj = std::env::temp_dir().join(format!(
-            "winc_lc_foreign_py_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&unrelated_proj);
-        std::fs::create_dir_all(&unrelated_proj).unwrap();
-        std::fs::write(unrelated_proj.join("pyproject.toml"), "[project]\nname = \"app\"\n").unwrap();
-        let foreign_lc_file = unrelated_proj.join("1.two-sum.py");
-        assert_eq!(
-            resolve_lsp_workspace_root(&foreign_lc_file, &dir.join("unrelated_configured")),
-            None
-        );
-        let _ = std::fs::remove_dir_all(&unrelated_proj);
-
         // Go & Java subdir helpers only appear in subdirs and Java only on demand
         let go_sub = dir.join("0001-0100");
         ensure_lsp_subdir_files(&dir, &go_sub, "golang", "package leetcode\n");
@@ -2498,5 +2474,43 @@ int main() { return 0; }
         assert!(!go_sub.join(".winc-lc").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalizes_language_aliases_and_matches_snippets() {
+        assert_eq!(normalize_lang_slug("Go"), "golang");
+        assert_eq!(normalize_lang_slug("go"), "golang");
+        assert_eq!(normalize_lang_slug("C++"), "cpp");
+        assert_eq!(normalize_lang_slug("C#"), "csharp");
+        assert_eq!(normalize_lang_slug("js"), "javascript");
+        assert_eq!(normalize_lang_slug("TS"), "typescript");
+        assert_eq!(normalize_lang_slug("py"), "python3");
+        assert_eq!(normalize_lang_slug("rs"), "rust");
+        assert_eq!(lang_info("go").ext, "go");
+        assert_eq!(lang_info("pythondata").ext, "py");
+        assert_eq!(lang_info("cangjie").ext, "cj");
+
+        let snippets = vec![
+            CodeSnippet {
+                lang: "C++".to_string(),
+                lang_slug: "cpp".to_string(),
+                code: String::new(),
+            },
+            CodeSnippet {
+                lang: "Python3".to_string(),
+                lang_slug: "python3".to_string(),
+                code: String::new(),
+            },
+            CodeSnippet {
+                lang: "Go".to_string(),
+                lang_slug: "golang".to_string(),
+                code: String::new(),
+            },
+        ];
+        assert_eq!(match_snippet_lang(&snippets, "go"), Some("golang"));
+        assert_eq!(match_snippet_lang(&snippets, "Go"), Some("golang"));
+        assert_eq!(match_snippet_lang(&snippets, "python"), Some("python3"));
+        assert_eq!(match_snippet_lang(&snippets, "c++"), Some("cpp"));
+        assert_eq!(match_snippet_lang(&snippets, "rust"), None);
     }
 }

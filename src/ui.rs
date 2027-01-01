@@ -1,14 +1,16 @@
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::codegen::match_snippet_lang;
 use crate::html2md::{
     html_to_markdown, parse_solution_segments, rewrite_markdown_images, solution_lang_matches,
     SolutionSegment,
 };
 use crate::models::{
-    AccountFavoritesState, DailyChallenge, Difficulty, DifficultyCounts, Endpoint, JudgeResult, ProblemDetail,
-    ProblemStatus, ProblemSummary, SavedPlanEntry, SolutionArticle, SolutionSummary,
-    StudyPlanDetail, TagCategoryGroup, TopicTagInfo, UserProgressCounts, UserSession,
+    AccountFavoritesState, CrossProblemJudgeNotice, DailyChallenge, Difficulty, DifficultyCounts,
+    Endpoint, JudgeResult, ProblemDetail, ProblemStatus, ProblemSummary, SavedPlanEntry,
+    SolutionArticle, SolutionSummary, StudyPlanDetail, TagCategoryGroup, TopicTagInfo,
+    UserProgressCounts, UserSession,
 };
 use crate::protocol::{
     node_button, node_clickable_card, node_code, node_column, node_heading, node_input, node_link,
@@ -2013,6 +2015,7 @@ pub struct ProblemPanelCtx<'a> {
     pub sol_carousel_idx: &'a HashMap<usize, usize>,
     pub is_random_picked: bool,
     pub active_editor_problem_id: Option<&'a str>,
+    pub cross_judge_notice: Option<&'a CrossProblemJudgeNotice>,
     pub image_keys: &'a HashMap<String, String>,
     pub copied_tag: Option<&'a str>,
 }
@@ -2224,6 +2227,68 @@ pub fn build_problem_panel_nodes(ctx: &ProblemPanelCtx<'_>) -> Vec<Value> {
         nodes.push(node_row(6, nav_btns));
     }
 
+    if let Some(notice) = ctx.cross_judge_notice {
+        let tone = if notice.is_error || !notice.accepted {
+            "error"
+        } else {
+            "success"
+        };
+        let label_tag = if notice.is_submit {
+            if cn { "提交" } else { "Submit" }
+        } else if cn {
+            "测试"
+        } else {
+            "Test"
+        };
+        let headline = if notice.frontend_id.is_empty() {
+            format!("[{label_tag}] {} — {}", notice.title, notice.summary)
+        } else {
+            format!(
+                "[{label_tag}] #{} {} — {}",
+                notice.frontend_id, notice.title, notice.summary
+            )
+        };
+        let view_label = if notice.frontend_id.is_empty() {
+            if cn { "查看结果".to_string() } else { "View Result".to_string() }
+        } else if cn {
+            format!("查看 #{} 结果", notice.frontend_id)
+        } else {
+            format!("View #{} Result", notice.frontend_id)
+        };
+        nodes.push(node_column(
+            Some("cross_judge_notice_card"),
+            4,
+            false,
+            true,
+            vec![
+                node_text_tone(&headline, tone),
+                node_row(
+                    6,
+                    vec![
+                        node_button(
+                            "btn_open_cross_judge",
+                            &view_label,
+                            !notice.accepted,
+                            Some("winc:test"),
+                            false,
+                            None,
+                            false,
+                        ),
+                        node_button(
+                            "btn_dismiss_cross_judge",
+                            if cn { "关闭" } else { "Dismiss" },
+                            false,
+                            Some("winc:clean"),
+                            false,
+                            None,
+                            false,
+                        ),
+                    ],
+                ),
+            ],
+        ));
+    }
+
     // Fixed Header
     let main_title = format!("#{} {}", detail.frontend_id, detail.display_title_for(cn));
     nodes.push(node_heading(&main_title));
@@ -2250,10 +2315,13 @@ pub fn build_problem_panel_nodes(ctx: &ProblemPanelCtx<'_>) -> Vec<Value> {
     } else {
         detail.code_snippets.iter().map(|s| s.lang.clone()).collect()
     };
-    let selected_lang_idx = detail
-        .code_snippets
-        .iter()
-        .position(|s| s.lang_slug.eq_ignore_ascii_case(ctx.selected_lang))
+    let selected_lang_idx = match_snippet_lang(&detail.code_snippets, ctx.selected_lang)
+        .and_then(|matched| {
+            detail
+                .code_snippets
+                .iter()
+                .position(|s| s.lang_slug.eq_ignore_ascii_case(matched))
+        })
         .unwrap_or(0);
 
     nodes.push(node_row(

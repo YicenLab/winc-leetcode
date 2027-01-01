@@ -255,6 +255,18 @@ impl DailyChallenge {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct CrossProblemJudgeNotice {
+    pub endpoint: Endpoint,
+    pub title_slug: String,
+    pub frontend_id: String,
+    pub title: String,
+    pub is_submit: bool,
+    pub accepted: bool,
+    pub is_error: bool,
+    pub summary: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeSnippet {
     pub lang: String,
@@ -690,6 +702,9 @@ impl Default for PluginSettings {
 
 impl PluginSettings {
     pub fn update_from_json(&mut self, map: &serde_json::Map<String, serde_json::Value>) {
+        // Reconstruct from defaults so omitted default-valued keys reset cleanly
+        // (e.g. changing defaultLanguage back to `cpp` or endpoint back to `leetcode-cn`).
+        *self = Self::default();
         if let Some(v) = map.get("endpoint").and_then(|v| v.as_str()) {
             self.endpoint = Endpoint::from_str_loose(v);
         }
@@ -697,8 +712,9 @@ impl PluginSettings {
             self.ui_language = UiLanguage::from_str_loose(v);
         }
         if let Some(v) = map.get("defaultLanguage").and_then(|v| v.as_str()) {
-            if !v.trim().is_empty() {
-                self.default_language = v.trim().to_string();
+            let norm = crate::codegen::normalize_lang_slug(v);
+            if !norm.is_empty() {
+                self.default_language = norm;
             }
         }
         if let Some(v) = map.get("workspaceFolder").and_then(|v| v.as_str()) {

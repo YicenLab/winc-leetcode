@@ -128,6 +128,7 @@ fn find_macos_app_bundle(bundle_id: &str) -> Option<PathBuf> {
         "com.google.chrome" => Some("/Applications/Google Chrome.app"),
         "com.microsoft.edgemac" => Some("/Applications/Microsoft Edge.app"),
         "com.brave.browser" => Some("/Applications/Brave Browser.app"),
+        "com.brave.origin" | "com.brave.browser.origin" => Some("/Applications/Brave Origin.app"),
         "com.vivaldi.vivaldi" => Some("/Applications/Vivaldi.app"),
         "company.thebrowser.browser" => Some("/Applications/Arc.app"),
         "com.operasoftware.opera" => Some("/Applications/Opera.app"),
@@ -347,6 +348,33 @@ fn parse_desktop_exec_bin(desktop_content: &str) -> Option<String> {
     None
 }
 
+fn resolve_custom_browser_path(raw: &str) -> Option<PathBuf> {
+    let pb = PathBuf::from(raw.trim());
+    if pb.is_file() {
+        return Some(pb);
+    }
+    #[cfg(target_os = "macos")]
+    if pb.is_dir() && pb.extension().and_then(|e| e.to_str()) == Some("app") {
+        let info_plist = pb.join("Contents/Info.plist");
+        if let Ok(exec_out) = std::process::Command::new("plutil")
+            .args(["-extract", "CFBundleExecutable", "raw", "-o", "-"])
+            .arg(&info_plist)
+            .output()
+        {
+            if exec_out.status.success() {
+                let exec_name = String::from_utf8_lossy(&exec_out.stdout).trim().to_string();
+                if !exec_name.is_empty() {
+                    let bin = pb.join("Contents/MacOS").join(exec_name);
+                    if bin.is_file() {
+                        return Some(bin);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Resolves the browser to launch for automatic Cookie capture:
 /// 1. User-configured custom path (if set)
 /// 2. System default browser across Windows / macOS / Linux (if Chromium-based)
@@ -355,8 +383,7 @@ pub fn find_chromium_browser(custom_path: Option<&str>) -> Option<PathBuf> {
     if let Some(p) = custom_path {
         let trimmed = p.trim();
         if !trimmed.is_empty() {
-            let pb = PathBuf::from(trimmed);
-            if pb.is_file() {
+            if let Some(pb) = resolve_custom_browser_path(trimmed) {
                 return Some(pb);
             }
         }
@@ -375,11 +402,18 @@ pub fn find_chromium_browser(custom_path: Option<&str>) -> Option<PathBuf> {
             PathBuf::from(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
             PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
             PathBuf::from(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+            PathBuf::from(r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"),
+            PathBuf::from(r"C:\Program Files\BraveSoftware\Brave-Origin\Application\brave.exe"),
+            PathBuf::from(r"C:\Program Files\BraveSoftware\Brave-Origin\Application\brave-origin.exe"),
         ];
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             let base = PathBuf::from(local);
             candidates.push(base.join(r"Microsoft\Edge\Application\msedge.exe"));
             candidates.push(base.join(r"Google\Chrome\Application\chrome.exe"));
+            candidates.push(base.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"));
+            candidates.push(base.join(r"BraveSoftware\Brave-Origin\Application\brave.exe"));
+            candidates.push(base.join(r"BraveSoftware\Brave-Origin\Application\brave-origin.exe"));
+            candidates.push(base.join(r"Vivaldi\Application\vivaldi.exe"));
         }
         candidates.into_iter().find(|p| p.is_file())
     }
@@ -390,6 +424,7 @@ pub fn find_chromium_browser(custom_path: Option<&str>) -> Option<PathBuf> {
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
             "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
             "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/Applications/Brave Origin.app/Contents/MacOS/Brave Origin",
             "/Applications/Arc.app/Contents/MacOS/Arc",
             "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi",
             "/Applications/Chromium.app/Contents/MacOS/Chromium",
@@ -408,6 +443,7 @@ pub fn find_chromium_browser(custom_path: Option<&str>) -> Option<PathBuf> {
             "/usr/bin/microsoft-edge-stable",
             "/usr/bin/microsoft-edge",
             "/usr/bin/brave-browser",
+            "/usr/bin/brave-origin",
             "/usr/bin/vivaldi-stable",
             "/usr/bin/chromium",
             "/usr/bin/chromium-browser",
@@ -492,6 +528,24 @@ fn clear_profile_at(dir: &Path) {
     }
 }
 
+/// Distinguishes user-initiated cancellation from browser/CDP capture failures so callers
+/// can offer a direct manual-Cookie fallback only when automatic capture failed.
+#[derive(Debug)]
+pub enum BrowserSignInError {
+    Cancelled(String),
+    CaptureFailed(String),
+}
+
+impl std::fmt::Display for BrowserSignInError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled(msg) | Self::CaptureFailed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for BrowserSignInError {}
+
 /// Launches the user's system default browser (when Chromium-based, or custom/fallback Chromium)
 /// with an isolated profile & loopback CDP port directly to the official LeetCode login page,
 /// waits for the user to finish signing in, automatically captures `LEETCODE_SESSION` & `csrftoken`,
@@ -501,20 +555,50 @@ pub async fn browser_interactive_sign_in(
     endpoint: Endpoint,
     custom_browser_path: Option<&str>,
     zh: bool,
-) -> Result<UserSession> {
-    let browser = match find_chromium_browser(custom_browser_path) {
-        Some(b) => b,
-        None => {
-            open_in_system_default_browser(login_url(endpoint));
-            return Err(anyhow!(if zh {
-                "已用系统默认浏览器打开登录页；该浏览器不支持自动回传 Cookie，请切换登录方式为「手动粘贴 Cookie」"
-            } else {
-                "Opened login page in your default browser; automatic Cookie capture requires a Chromium-based browser. Please switch Login Method to Manual Cookie Paste."
-            }));
+) -> std::result::Result<UserSession, BrowserSignInError> {
+    let custom_trimmed = custom_browser_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let browser = if let Some(custom) = custom_trimmed {
+        match resolve_custom_browser_path(custom) {
+            Some(b) => b,
+            None => {
+                return Err(BrowserSignInError::CaptureFailed(if zh {
+                    format!(
+                        "未找到设置的浏览器路径：{custom}。请检查插件设置中的「浏览器路径」，或改用「手动粘贴 Cookie」登录。"
+                    )
+                } else {
+                    format!(
+                        "Configured browser path not found: {custom}. Check Browser Path in settings or use Manual Cookie Paste."
+                    )
+                }));
+            }
+        }
+    } else {
+        match find_chromium_browser(None) {
+            Some(b) => b,
+            None => {
+                open_in_system_default_browser(login_url(endpoint));
+                return Err(BrowserSignInError::CaptureFailed(
+                    if zh {
+                        "已用系统默认浏览器打开登录页；该浏览器不支持自动回传 Cookie，请使用「手动粘贴 Cookie」登录。"
+                    } else {
+                        "Opened login page in your default browser; automatic Cookie capture requires a Chromium-based browser. Please use Manual Cookie Paste."
+                    }
+                    .to_string(),
+                ));
+            }
         }
     };
 
-    let port = allocate_local_port()?;
+    let browser_name = browser
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("browser")
+        .to_string();
+
+    let port = allocate_local_port()
+        .map_err(|e| BrowserSignInError::CaptureFailed(format!("{e:#}")))?;
     let _ = ensure_app_data_dir();
     let profile_dir = browser_profile_dir(endpoint);
     let profile_existed = profile_dir.exists();
@@ -526,6 +610,7 @@ pub async fn browser_interactive_sign_in(
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .arg("--disable-default-apps")
+        .arg("--no-service-autorun")
         .arg("--window-size=1024,760")
         .arg("--new-window")
         .arg(login_url(endpoint))
@@ -533,18 +618,19 @@ pub async fn browser_interactive_sign_in(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-    let mut child = cmd.spawn().with_context(|| {
-        if zh {
-            format!("启动浏览器失败: {}", browser.display())
+    let mut child = cmd.spawn().map_err(|e| {
+        BrowserSignInError::CaptureFailed(if zh {
+            format!("启动浏览器失败 ({browser_name}): {e}")
         } else {
-            format!("Failed to launch browser: {}", browser.display())
-        }
+            format!("Failed to launch browser ({browser_name}): {e}")
+        })
     })?;
 
     let local_http = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(3))
-        .build()?;
+        .timeout(Duration::from_secs(2))
+        .build()
+        .map_err(|e| BrowserSignInError::CaptureFailed(format!("{e:#}")))?;
 
     let closed_msg = if zh {
         "登录窗口已关闭，已取消登录"
@@ -554,10 +640,13 @@ pub async fn browser_interactive_sign_in(
 
     let version_url = format!("http://127.0.0.1:{port}/json/version");
     let mut ws_url: Option<String> = None;
-    for _ in 0..50 {
-        if let Ok(Some(_)) = child.try_wait() {
-            return Err(anyhow!(closed_msg));
-        }
+    let mut launcher_exited = false;
+    let mut post_exit_probes = 0u8;
+
+    // Wait up to ~10s for CDP to come up. If the spawned executable exits early, probe a few
+    // more times: launcher stubs (e.g. Store/wrapper builds) exit after spawning the real browser
+    // with CDP alive, whereas single-instance handoff forwards to an existing window without CDP.
+    for _ in 0..34 {
         if let Ok(resp) = local_http.get(&version_url).send().await {
             if let Ok(val) = resp.json::<Value>().await {
                 if let Some(url) = val.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) {
@@ -566,106 +655,137 @@ pub async fn browser_interactive_sign_in(
                 }
             }
         }
+        if !launcher_exited && matches!(child.try_wait(), Ok(Some(_))) {
+            launcher_exited = true;
+        }
+        if launcher_exited {
+            post_exit_probes += 1;
+            if post_exit_probes >= 5 {
+                break;
+            }
+        }
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
 
     let ws_url = match ws_url {
         Some(u) => u,
         None => {
-            let _ = child.kill().await;
-            return Err(anyhow!(if zh {
-                "未能连接到浏览器调试端口，请重试或改用「手动粘贴 Cookie」"
+            if !launcher_exited {
+                let _ = child.kill().await;
+            }
+            if !profile_existed {
+                clear_profile_at(&profile_dir);
+            }
+            return Err(BrowserSignInError::CaptureFailed(if launcher_exited {
+                if zh {
+                    format!(
+                        "{browser_name} 将窗口转交给了已运行的浏览器实例（未开启调试端口），无法自动抓取 Cookie。请先彻底关闭该浏览器后重试，或改用「手动粘贴 Cookie」登录。"
+                    )
+                } else {
+                    format!(
+                        "{browser_name} handed off to an already-running browser instance without a debugging port, so automatic Cookie capture cannot attach. Close all {browser_name} windows and retry, or use Manual Cookie Paste."
+                    )
+                }
+            } else if zh {
+                format!(
+                    "10 秒内未能连接到 {browser_name} 的调试端口（CDP），该浏览器版本可能禁用了本地调试端口。请改用 Chrome/Edge 或使用「手动粘贴 Cookie」登录。"
+                )
             } else {
-                "Could not connect to browser debugging port. Please retry or use Manual Cookie Paste."
+                format!(
+                    "Timed out (10s) connecting to {browser_name}'s local debugging port (CDP). This browser build may restrict remote debugging—try Chrome/Edge or use Manual Cookie Paste."
+                )
             }));
         }
     };
 
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
         .await
-        .context(if zh {
-            "连接本地浏览器 CDP WebSocket 失败"
-        } else {
-            "Failed to connect to local browser CDP WebSocket"
+        .map_err(|e| {
+            BrowserSignInError::CaptureFailed(if zh {
+                format!("连接 {browser_name} 本地调试通道 (CDP WebSocket) 失败：{e}")
+            } else {
+                format!("Failed to connect to {browser_name} CDP WebSocket: {e}")
+            })
         })?;
 
     let mut req_id: i64 = 1;
-    let mut last_tested_session = String::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+    let mut last_failed_session = String::new();
+    let mut same_session_failures: u8 = 0;
+    let mut saw_open_page = false;
+    let ws_connected_at = tokio::time::Instant::now();
+    let deadline = ws_connected_at + Duration::from_secs(300);
 
-    let outcome: Result<UserSession> = loop {
+    let outcome: std::result::Result<UserSession, BrowserSignInError> = loop {
         if tokio::time::Instant::now() >= deadline {
-            break Err(anyhow!(if zh {
-                "浏览器登录超时（5 分钟），请重试"
+            break Err(BrowserSignInError::CaptureFailed(if zh {
+                "浏览器登录超时（5 分钟）未检测到有效力扣会话。请重试或改用「手动粘贴 Cookie」。"
+                    .to_string()
             } else {
-                "Browser sign-in timed out (5 min). Please retry."
+                "Browser sign-in timed out (5 min) without detecting an active LeetCode session. Retry or use Manual Cookie Paste."
+                    .to_string()
             }));
         }
-        if let Ok(Some(_)) = child.try_wait() {
-            break Err(anyhow!(closed_msg));
+        if !launcher_exited && matches!(child.try_wait(), Ok(Some(_))) {
+            break Err(BrowserSignInError::Cancelled(closed_msg.to_string()));
         }
 
-        let call_id = req_id;
-        req_id += 1;
-        let payload = json!({
-            "id": call_id,
-            "method": "Storage.getCookies",
-            "params": {}
-        });
+        // Primary channel: Storage.getCookies; fallback channel: Network.getAllCookies
+        // (covers Chromium/Brave privacy-partitioning builds where one API omits cookies).
+        let (session_val, cookie_header) =
+            match fetch_cdp_cookies(&mut ws, &mut req_id, endpoint).await {
+                Ok(found) => found,
+                Err(CdpPollError::Disconnected) => {
+                    break Err(BrowserSignInError::Cancelled(closed_msg.to_string()));
+                }
+                Err(CdpPollError::Timeout) => {
+                    if !launcher_exited && matches!(child.try_wait(), Ok(Some(_))) {
+                        break Err(BrowserSignInError::Cancelled(closed_msg.to_string()));
+                    }
+                    if !cdp_has_open_page(&mut ws, &mut req_id).await
+                        && (saw_open_page || ws_connected_at.elapsed() >= Duration::from_secs(4))
+                    {
+                        break Err(BrowserSignInError::Cancelled(closed_msg.to_string()));
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            };
 
-        if ws.send(Message::Text(payload.to_string().into())).await.is_err() {
-            break Err(anyhow!(closed_msg));
+        if session_val.is_empty() {
+            if cdp_has_open_page(&mut ws, &mut req_id).await {
+                saw_open_page = true;
+            } else if saw_open_page || ws_connected_at.elapsed() >= Duration::from_secs(4) {
+                // Covers Edge Startup Boost / macOS Dock / launcher stubs where the process stays
+                // alive after the user closes the login window.
+                break Err(BrowserSignInError::Cancelled(closed_msg.to_string()));
+            }
         }
 
-        let cookies_val = match read_cdp_reply(&mut ws, call_id).await {
-            Ok(v) => v,
-            Err(_) => {
-                if let Ok(Some(_)) = child.try_wait() {
-                    break Err(anyhow!(closed_msg));
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
+        if !session_val.is_empty() {
+            if session_val != last_failed_session {
+                last_failed_session.clear();
+                same_session_failures = 0;
             }
-        };
-
-        if let Some(cookies) = cookies_val
-            .get("result")
-            .and_then(|r| r.get("cookies"))
-            .and_then(|c| c.as_array())
-        {
-            let mut session_val = String::new();
-            let mut pairs: Vec<(String, String)> = Vec::new();
-
-            for c in cookies {
-                let domain = c.get("domain").and_then(|v| v.as_str()).unwrap_or("");
-                if !cookie_domain_matches(domain, endpoint) {
-                    continue;
-                }
-                let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let value = c.get("value").and_then(|v| v.as_str()).unwrap_or("");
-                if name.is_empty() || value.is_empty() {
-                    continue;
-                }
-                if name.eq_ignore_ascii_case("LEETCODE_SESSION") {
-                    session_val = value.to_string();
-                }
-                pairs.push((name.to_string(), value.to_string()));
-            }
-
-            if !session_val.is_empty() && session_val != last_tested_session {
-                let cookie_header = pairs
-                    .iter()
-                    .map(|(k, v)| format!("{k}={v}"))
-                    .collect::<Vec<_>>()
-                    .join("; ");
-
+            if same_session_failures < 3 {
                 match api.sign_in_with_cookie(endpoint, &cookie_header, zh).await {
                     Ok(sess) => {
                         show_login_success_in_browser(&mut ws, &mut req_id, &sess, zh).await;
                         break Ok(sess);
                     }
-                    Err(_) => {
-                        last_tested_session = session_val;
+                    Err(e) => {
+                        last_failed_session = session_val;
+                        same_session_failures += 1;
+                        if same_session_failures >= 3 {
+                            break Err(BrowserSignInError::CaptureFailed(if zh {
+                                format!(
+                                    "已检测到浏览器会话 Cookie，但验证力扣登录态连续失败：{e:#}"
+                                )
+                            } else {
+                                format!(
+                                    "Captured browser session Cookie, but LeetCode verification failed: {e:#}"
+                                )
+                            }));
+                        }
                     }
                 }
             }
@@ -678,10 +798,12 @@ pub async fn browser_interactive_sign_in(
     let _ = ws.send(Message::Text(close_msg.to_string().into())).await;
     let _ = ws.close(None).await;
 
-    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-    if let Ok(None) = child.try_wait() {
-        let _ = child.kill().await;
-        let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+    if !launcher_exited {
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        if let Ok(None) = child.try_wait() {
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+        }
     }
 
     // If the user closed/cancelled before signing in and no profile existed beforehand,
@@ -691,6 +813,96 @@ pub async fn browser_interactive_sign_in(
     }
 
     outcome
+}
+
+fn extract_leetcode_cookies(cookies: &[Value], endpoint: Endpoint) -> (String, String) {
+    let mut session_val = String::new();
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for c in cookies {
+        let domain = c.get("domain").and_then(|v| v.as_str()).unwrap_or("");
+        if !cookie_domain_matches(domain, endpoint) {
+            continue;
+        }
+        let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let value = c.get("value").and_then(|v| v.as_str()).unwrap_or("");
+        if name.is_empty() || value.is_empty() {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("LEETCODE_SESSION") {
+            session_val = value.to_string();
+        }
+        pairs.push((name.to_string(), value.to_string()));
+    }
+    let header = pairs
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    (session_val, header)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CdpPollError {
+    Disconnected,
+    Timeout,
+}
+
+async fn fetch_cdp_cookies<S>(
+    ws: &mut S,
+    req_id: &mut i64,
+    endpoint: Endpoint,
+) -> std::result::Result<(String, String), CdpPollError>
+where
+    S: SinkExt<Message>
+        + StreamExt<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + Unpin,
+{
+    for method in ["Storage.getCookies", "Network.getAllCookies"] {
+        let call_id = *req_id;
+        *req_id += 1;
+        let payload = json!({ "id": call_id, "method": method, "params": {} });
+        ws.send(Message::Text(payload.to_string().into()))
+            .await
+            .map_err(|_| CdpPollError::Disconnected)?;
+        let reply = read_cdp_reply_typed(ws, call_id).await?;
+        if let Some(cookies) = reply
+            .get("result")
+            .and_then(|r| r.get("cookies"))
+            .and_then(|c| c.as_array())
+        {
+            let found = extract_leetcode_cookies(cookies, endpoint);
+            if !found.0.is_empty() {
+                return Ok(found);
+            }
+        }
+    }
+    Ok((String::new(), String::new()))
+}
+
+async fn cdp_has_open_page<S>(ws: &mut S, req_id: &mut i64) -> bool
+where
+    S: SinkExt<Message>
+        + StreamExt<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + Unpin,
+{
+    let id = *req_id;
+    *req_id += 1;
+    let payload = json!({ "id": id, "method": "Target.getTargets", "params": {} });
+    if ws.send(Message::Text(payload.to_string().into())).await.is_err() {
+        return false;
+    }
+    let Ok(reply) = read_cdp_reply(ws, id).await else {
+        return false;
+    };
+    reply
+        .get("result")
+        .and_then(|r| r.get("targetInfos"))
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .any(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
+        })
+        .unwrap_or(false)
 }
 
 async fn show_login_success_in_browser<S>(
@@ -813,13 +1025,16 @@ fn percent_encode_utf8(input: &str) -> String {
     out
 }
 
-async fn read_cdp_reply<S>(ws: &mut S, target_id: i64) -> Result<Value>
+async fn read_cdp_reply_typed<S>(
+    ws: &mut S,
+    target_id: i64,
+) -> std::result::Result<Value, CdpPollError>
 where
     S: StreamExt<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
 {
     let timeout = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(item) = ws.next().await {
-            let msg = item?;
+            let msg = item.map_err(|_| CdpPollError::Disconnected)?;
             if let Message::Text(txt) = msg {
                 if let Ok(val) = serde_json::from_str::<Value>(&txt) {
                     if val.get("id").and_then(|v| v.as_i64()) == Some(target_id) {
@@ -827,17 +1042,27 @@ where
                     }
                 }
             } else if matches!(msg, Message::Close(_)) {
-                return Err(anyhow!("CDP socket closed"));
+                return Err(CdpPollError::Disconnected);
             }
         }
-        Err(anyhow!("CDP stream ended"))
+        Err(CdpPollError::Disconnected)
     })
     .await;
 
     match timeout {
         Ok(res) => res,
-        Err(_) => Err(anyhow!("CDP reply timed out")),
+        Err(_) => Err(CdpPollError::Timeout),
     }
+}
+
+async fn read_cdp_reply<S>(ws: &mut S, target_id: i64) -> Result<Value>
+where
+    S: StreamExt<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    read_cdp_reply_typed(ws, target_id).await.map_err(|e| match e {
+        CdpPollError::Disconnected => anyhow!("CDP socket closed"),
+        CdpPollError::Timeout => anyhow!("CDP reply timed out"),
+    })
 }
 
 pub async fn self_test_browser_cdp() -> Result<String> {
@@ -988,11 +1213,49 @@ mod tests {
     #[test]
     fn recognizes_chromium_browsers_cross_platform() {
         assert!(is_chromium_browser_exe(Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe")));
+        assert!(is_chromium_browser_exe(Path::new(r"C:\Program Files\BraveSoftware\Brave-Origin\Application\brave.exe")));
+        assert!(is_chromium_browser_exe(Path::new(r"C:\Program Files\BraveSoftware\Brave-Origin\Application\brave-origin.exe")));
         assert!(is_chromium_browser_exe(Path::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")));
         assert!(is_chromium_browser_exe(Path::new("/Applications/Arc.app/Contents/MacOS/Arc")));
         assert!(is_chromium_browser_exe(Path::new("/usr/bin/brave-browser")));
         assert!(!is_chromium_browser_exe(Path::new("/usr/bin/firefox")));
         assert!(!is_chromium_browser_exe(Path::new("/Applications/Safari.app/Contents/MacOS/Safari")));
+    }
+
+    #[test]
+    fn extracts_site_scoped_cookies_from_cdp_reply() {
+        let cookies = vec![
+            json!({"domain": ".leetcode.com", "name": "LEETCODE_SESSION", "value": "com_tok"}),
+            json!({"domain": ".leetcode.cn", "name": "LEETCODE_SESSION", "value": "cn_tok"}),
+            json!({"domain": "leetcode.cn", "name": "csrftoken", "value": "cn_csrf"}),
+        ];
+        let (cn_sess, cn_header) = extract_leetcode_cookies(&cookies, Endpoint::Cn);
+        assert_eq!(cn_sess, "cn_tok");
+        assert!(cn_header.contains("LEETCODE_SESSION=cn_tok"));
+        assert!(cn_header.contains("csrftoken=cn_csrf"));
+        assert!(!cn_header.contains("com_tok"));
+
+        let (com_sess, com_header) = extract_leetcode_cookies(&cookies, Endpoint::Com);
+        assert_eq!(com_sess, "com_tok");
+        assert!(!com_header.contains("cn_tok"));
+    }
+
+    #[tokio::test]
+    async fn missing_custom_browser_path_fails_explicitly_without_silent_fallback() {
+        let api = LeetCodeApi::new().unwrap();
+        let res = browser_interactive_sign_in(
+            &api,
+            Endpoint::Cn,
+            Some("/nonexistent/winc-leetcode-browser-xyz"),
+            false,
+        )
+        .await;
+        match res {
+            Err(BrowserSignInError::CaptureFailed(msg)) => {
+                assert!(msg.contains("Configured browser path not found"));
+            }
+            other => panic!("expected CaptureFailed for missing custom path, got {other:?}"),
+        }
     }
 
     #[test]

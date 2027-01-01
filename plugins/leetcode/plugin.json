@@ -5,7 +5,7 @@
   "id": "yicenlab.leetcode",
   "name": "%plugin.name%",
   "description": "%plugin.description%",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "winc": ">=0.4.0",
   "license": "MIT",
   "categories": [
@@ -33,31 +33,6 @@
     },
     "files": [
       "icons/leetcode.svg"
-    ],
-    "documents": [
-      "*"
-    ],
-    "documentPatterns": [
-      "*.rs",
-      "*.cpp",
-      "*.cc",
-      "*.cxx",
-      "*.c",
-      "*.h",
-      "*.hpp",
-      "*.py",
-      "*.java",
-      "*.js",
-      "*.ts",
-      "*.go",
-      "*.cs",
-      "*.rb",
-      "*.swift",
-      "*.kt",
-      "*.scala",
-      "*.php",
-      "*.dart",
-      "*.sql"
     ],
     "platforms": [
       "macos",

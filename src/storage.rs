@@ -69,9 +69,12 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     }
 }
 
-/// Returns true if `ws_path` is already recognized as a dedicated LeetCode workspace:
-/// named `.winc-leetcode`/`winc-leetcode`/`.leetcode`/`leetcode`, marked with `.winc-lc/`,
-/// or containing an `@lc` solution file directly in its root directory.
+/// Returns true if `ws_path` is explicitly recognized as a dedicated LeetCode workspace:
+/// named `.winc-leetcode`/`winc-leetcode`/`.leetcode`/`leetcode`, or marked with `.winc-lc/`.
+///
+/// Folders recognized only by a stray `@lc app=` file in the root are NOT auto-recognized
+/// so opening or working in ordinary projects never writes `.winc-lc` or LSP config files
+/// without explicit user confirmation.
 pub fn is_recognized_leetcode_workspace(ws_path: &Path) -> bool {
     if !ws_path.is_dir() {
         return false;
@@ -86,10 +89,15 @@ pub fn is_recognized_leetcode_workspace(ws_path: &Path) -> bool {
                 || n.eq_ignore_ascii_case("leetcode")
         })
         .unwrap_or(false);
-    if named_lc || ws_path.join(".winc-lc").is_dir() {
-        return true;
+    named_lc || ws_path.join(".winc-lc").is_dir()
+}
+
+/// Returns true if `ws_path` directly contains a file with an `@lc app=` header in its root.
+/// Used only to clarify the confirmation picker prompt (never for silent file writes).
+pub fn workspace_has_root_lc_file(ws_path: &Path) -> bool {
+    if !ws_path.is_dir() {
+        return false;
     }
-    // Shallow, read-only root scan (capped at 64 files) for existing `@lc` headers.
     let Ok(entries) = fs::read_dir(ws_path) else {
         return false;
     };
@@ -327,7 +335,7 @@ mod tests {
             named
         );
 
-        // Workspace with an existing `@lc` solution file in root is recognized automatically
+        // Workspace with only a stray `@lc app=` file in root is NOT auto-recognized without confirmation
         let with_lc_file = dir.join("my_custom_algo");
         fs::create_dir_all(&with_lc_file).unwrap();
         fs::write(
@@ -335,10 +343,11 @@ mod tests {
             "/* @lc app=leetcode.cn id=1 lang=cpp */\n",
         )
         .unwrap();
-        assert!(is_recognized_leetcode_workspace(&with_lc_file));
+        assert!(workspace_has_root_lc_file(&with_lc_file));
+        assert!(!is_recognized_leetcode_workspace(&with_lc_file));
         assert_eq!(
             resolve_solutions_dir_path(Some(with_lc_file.to_str().unwrap()), ""),
-            with_lc_file
+            home_default
         );
 
         let _ = fs::remove_dir_all(&dir);
